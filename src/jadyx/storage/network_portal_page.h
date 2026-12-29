@@ -499,11 +499,19 @@ async function fingerprint(file){
  return sha256(bytes);
 }
 const base64=s=>btoa(String.fromCharCode(...new TextEncoder().encode(s)));
-function patch(url,offset,blob){return new Promise((resolve,reject)=>{
+// A browser (Safari above all) can leave a block waiting without ever failing it. One with
+// nothing sent or answered for this long is given up; the caller resumes from the console's offset.
+const stallLimit=20000;
+// On iOS and macOS, WebKit never finishes a request whose body is a slice of a file on disk: the
+// console confirms the block and the page waits forever. A copy in memory (one block at a time, and
+// as a Blob: a bare ArrayBuffer can hang the same way) is answered as it should be.
+async function patch(url,offset,slice){const blob=new Blob([await slice.arrayBuffer()]);if(stopped)throw Error('paused');return new Promise((resolve,reject)=>{
  const xhr=new XMLHttpRequest();currentXHR=xhr;xhr.open('PATCH',url);
+ let alive=performance.now(),stalled=false;if(xhr.upload)xhr.upload.onprogress=()=>{alive=performance.now();};
+ const watch=setInterval(()=>{if(performance.now()-alive>=stallLimit){stalled=true;xhr.abort();}},2000),end=()=>{clearInterval(watch);currentXHR=null;};
  for(const [key,value]of Object.entries(headers({'Content-Type':'application/offset+octet-stream','Upload-Offset':String(offset)})))xhr.setRequestHeader(key,value);
- xhr.onload=()=>{currentXHR=null;if(xhr.status===204)resolve(Number(xhr.getResponseHeader('Upload-Offset')));else{let error='interrupted';try{error=JSON.parse(xhr.responseText).error||error;}catch{}reject(Error(xhr.status===401?'lost':error));}};
- xhr.onerror=()=>{currentXHR=null;reject(Error('interrupted'));};xhr.onabort=()=>{currentXHR=null;reject(Error('paused'));};xhr.send(blob);
+ xhr.onload=()=>{end();if(xhr.status===204)resolve(Number(xhr.getResponseHeader('Upload-Offset')));else{let error='interrupted';try{error=JSON.parse(xhr.responseText).error||error;}catch{}reject(Error(xhr.status===401?'lost':error));}};
+ xhr.onerror=()=>{end();reject(Error('interrupted'));};xhr.onabort=()=>{end();reject(Error(stalled?'interrupted':'paused'));};xhr.send(blob);
 });}
 // Games and updates/DLC share this resumable client. A target names the status record, its
 // route, the extra metadata (an update/DLC names its kind and game) and where speed is shown.
@@ -533,7 +541,7 @@ async function sendFile(file,name,target=gameTarget){
  const speed=rates.reduce((a,x)=>a+x.bytes,0)/rates.reduce((a,x)=>a+x.time,0);
  $(target.rate).textContent=words.speed+': '+mib(speed)+' MiB/s';$(target.eta).textContent=words.eta+': '+formatDuration((file.size-offset)/speed);attempts=0;
  }catch(error){
- if(stopped||error.message==='paused'||error.message==='lost'||!['interrupted','offset'].includes(error.message)||attempts++>=5)throw error;
+ if(stopped||error.message==='paused'||error.message==='lost'||!['interrupted','offset','busy'].includes(error.message)||attempts++>=5)throw error;
  await delay(Math.min(3000,250*2**attempts));if(stopped)throw Error('paused');
  offset=Number((await api(url,{method:'HEAD'})).headers.get('Upload-Offset'));
  }
@@ -1401,7 +1409,7 @@ async function sendSystem(kind){
     if(stopped)throw Error('paused');const before=offset;
     try{offset=await patch(url,offset,file.slice(offset,Math.min(file.size,offset+chunk)));
      if(!Number.isSafeInteger(offset)||offset<=before||offset>file.size)throw Error('offset');attempts=0;
-    }catch(error){if(stopped||!['interrupted','offset'].includes(error.message)||attempts++>=5)throw error;
+    }catch(error){if(stopped||!['interrupted','offset','busy'].includes(error.message)||attempts++>=5)throw error;
      await delay(Math.min(3000,250*2**attempts));offset=Number((await api(url,{method:'HEAD'})).headers.get('Upload-Offset'));}
    }
    await api(url+'/finish',{method:'POST'});
