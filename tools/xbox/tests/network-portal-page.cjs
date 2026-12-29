@@ -18,6 +18,8 @@ for(const size of [0,3,55,56,63,64,65,128,131072]){
  const bytes=crypto.randomBytes(size);
  assert.equal(functions.sha256(bytes),crypto.createHash('sha256').update(bytes).digest('hex'));
 }
+// What the page sends: a block copied into memory, never the file's own slice (WebKit hangs on those).
+class MemoryBlob{constructor(parts){this.memory=true;this.size=parts.reduce((sum,part)=>sum+part.byteLength,0);}}
 (async()=>{
  const content=crypto.randomBytes(250000),blob=new Blob([content]);
  const file={name:'prueba á.nsp',size:blob.size,lastModified:123,slice:(a,b)=>blob.slice(a,b)};
@@ -33,7 +35,8 @@ for(const size of [0,3,55,56,63,64,65,128,131072]){
  await browserScenario({collision:true});
  await browserScenario({pause:true});
  await browserScenario({queue:true});
- console.log('PASS: browser client mocked 5GiB queue/chunks4-16-64/64-bit resume/lost ACK/different file/collision/pause; no whole-file arrayBuffer');
+ await browserScenario({stall:true});
+ console.log('PASS: browser client mocked 5GiB queue/chunks4-16-64/64-bit resume/lost ACK/different file/collision/pause/silent stall; no whole-file arrayBuffer');
  for(const language of ['es','en','pt-BR'])for(const kind of ['keys','firmware'])for(const zip of [false,true])await systemScenario(kind,zip,language);
  console.log('PASS: browser keys/firmware, ZIP/loose, review warning checkbox and explicit confirmation (mock HTTP)');
  for(const language of ['es','en','pt-BR'])await libraryScenario(language);
@@ -59,10 +62,10 @@ async function browserScenario(options){
  };
  const length=5*1024**3,id='a'.repeat(32),name='base.nsp';
  const selected={name,size:length,lastModified:123,slice:(start,end=length)=>({size:end-start,arrayBuffer:async()=>{
-  assert.ok(end-start<=65536,'large file must never be loaded as ArrayBuffer');return new Uint8Array(end-start).buffer;
+  assert.ok(end-start<=(options.chunk||16)*1048576,'never more than one block of a large file in memory');return end-start<=65536?new Uint8Array(end-start).buffer:{byteLength:end-start};
  }})};
  let job={id:'',phase:'idle',offset:0,received:0,length:0,free_bytes:80*1024**3,available:true,busy:false,error:''};
- let writes=0,lost=false,controlPromise,context;const completed=[];
+ let writes=0,lost=false,controlPromise,context,clock=0,stalls=0,busy=0;const watchers=new Map();const completed=[];
  const response=(status,json={},headers={})=>({status,ok:status>=200&&status<300,json:async()=>JSON.parse(JSON.stringify(json)),
   headers:{get:key=>Object.entries(headers).find(([name])=>name.toLowerCase()===key.toLowerCase())?.[1]??null}});
  const fetch=async(url,request={})=>{
@@ -91,7 +94,11 @@ async function browserScenario(options){
   send(blob){
    assert.equal(this.headers['Content-Type'],'application/offset+octet-stream');
    assert.equal(Number(this.headers['Upload-Offset']),job.offset);
+   assert.ok(blob.memory,'a block is sent from memory');
    assert.ok(blob.size>0&&blob.size<=(options.chunk||16)*1048576);
+   // The second block never gets an answer, nor an error: only the page's own watch can end it.
+   if(options.stall&&writes===1&&!stalls){stalls++;for(let i=0;i<30;i++)queueMicrotask(()=>{clock+=1000;for(const tick of [...watchers.values()])tick();});return;}
+   if(options.stall&&stalls&&!busy){busy++;queueMicrotask(()=>{this.status=409;this.responseText='{"error":"busy"}';this.onload();});return;}
    job.offset+=blob.size;job.received=job.offset;writes++;
    queueMicrotask(()=>{
     if(options.lostAck&&!lost){lost=true;this.onerror();return;}
@@ -100,10 +107,12 @@ async function browserScenario(options){
    });
   }
  }
- context=vm.createContext({document:{getElementById:element,documentElement:{},body:{classList:{toggle(){},add(){},remove(){}},append(){}}},navigator:{language:'es'},
+ context=vm.createContext({Blob:MemoryBlob,document:{getElementById:element,documentElement:{},body:{classList:{toggle(){},add(){},remove(){}},append(){}}},navigator:{language:'es'},
   location:{search:'?chunk='+(options.chunk||16),hash:''},URLSearchParams,TextEncoder,Uint8Array,Uint32Array,DataView,
-  performance,XMLHttpRequest:XHR,fetch,btoa:value=>Buffer.from(value,'binary').toString('base64'),
-  setTimeout:callback=>{queueMicrotask(callback);return 1;},setInterval:()=>1,clearInterval:()=>{},selected});
+  performance:options.stall?{now:()=>clock}:performance,XMLHttpRequest:XHR,fetch,btoa:value=>Buffer.from(value,'binary').toString('base64'),
+  setTimeout:callback=>{queueMicrotask(callback);return 1;},
+  setInterval:(callback,every)=>{if(!options.stall||every!==2000)return 1;const key=watchers.size+2;watchers.set(key,callback);return key;},
+  clearInterval:key=>watchers.delete(key),selected});
  vm.runInContext(script,context);
  if(options.resume||options.different){
   const signature=await vm.runInContext('fingerprint(selected)',context);
@@ -126,6 +135,7 @@ async function browserScenario(options){
   assert.equal(element('queue').textContent,'');
  }
  if(options.queue)assert.deepEqual(completed,[name,'second.nsp']);
+ if(options.stall){assert.equal(stalls,1);assert.equal(busy,1);assert.equal(writes,length/(16*1048576));}
 }
 
 async function systemScenario(kind,zip,language){
@@ -134,7 +144,7 @@ async function systemScenario(kind,zip,language){
   addEventListener:(event,callback)=>callbacks.set(id+':'+event,callback)});return elements.get(id);};
  const id='b'.repeat(32),fileid='c'.repeat(32),length=1024*1024+1;
  const selected={name:zip?'source.zip':kind==='keys'?'prod.keys':'0'.repeat(32)+'.nca',size:length,lastModified:123,
-  slice:(start,end=length)=>({size:end-start,arrayBuffer:async()=>{assert.ok(end-start<=65536);return new Uint8Array(end-start).buffer;}})};
+  slice:(start,end=length)=>({size:end-start,arrayBuffer:async()=>{assert.ok(end-start<=16*1048576);return new Uint8Array(end-start).buffer;}})};
  let system={phase:'idle',available:true,busy:false},confirmations=0,writes=0;
  const response=(status,data={},headers={})=>({status,ok:status>=200&&status<300,json:async()=>JSON.parse(JSON.stringify(data)),headers:{get:k=>headers[k]??null}});
  const fetch=async(url,request={})=>{
@@ -164,7 +174,7 @@ async function systemScenario(kind,zip,language){
   getResponseHeader(k){return k==='Upload-Offset'?String(system.file.offset):null;}
   send(blob){assert.equal(Number(this.headers['Upload-Offset']),system.file.offset);system.file.offset+=blob.size;system.file.received=system.file.offset;writes++;queueMicrotask(()=>{this.status=204;this.onload();});}
  }
- const context=vm.createContext({document:{getElementById:element,documentElement:{},body:{classList:{toggle(){},add(){},remove(){}},append(){}}},navigator:{language},location:{search:'',hash:''},URLSearchParams,TextEncoder,Uint8Array,Uint32Array,DataView,
+ const context=vm.createContext({Blob:MemoryBlob,document:{getElementById:element,documentElement:{},body:{classList:{toggle(){},add(){},remove(){}},append(){}}},navigator:{language},location:{search:'',hash:''},URLSearchParams,TextEncoder,Uint8Array,Uint32Array,DataView,
   performance,XMLHttpRequest:XHR,fetch,btoa:v=>Buffer.from(v,'binary').toString('base64'),setTimeout:cb=>{queueMicrotask(cb);return 1;},setInterval:()=>1,clearInterval:()=>{}});
  vm.runInContext(script,context);
  assert.equal(element('keys-title').textContent,language==='es'?'Importar claves':language==='pt-BR'?'Importar chaves':'Import keys','initial keys card is a title, never an error');
@@ -221,7 +231,7 @@ async function libraryScenario(language){
   send(blob){assert.equal(Number(this.headers['Upload-Offset']),content.offset);content.offset+=blob.size;content.received=content.offset;queueMicrotask(()=>{this.status=204;this.onload();});}
  }
  const file={name:'patch.nsp',size:length,lastModified:1,slice:(start,end=length)=>({size:end-start,arrayBuffer:async()=>new Uint8Array(end-start).buffer})};
- const context=vm.createContext({document:{getElementById:element,createElement:make,documentElement:{},body:{classList:{toggle(){},add(){},remove(){}},append(){}}},navigator:{language},location:{search:'',hash:''},URLSearchParams,TextEncoder,Uint8Array,Uint32Array,DataView,
+ const context=vm.createContext({Blob:MemoryBlob,document:{getElementById:element,createElement:make,documentElement:{},body:{classList:{toggle(){},add(){},remove(){}},append(){}}},navigator:{language},location:{search:'',hash:''},URLSearchParams,TextEncoder,Uint8Array,Uint32Array,DataView,
   performance,XMLHttpRequest:XHR,fetch,URL:{createObjectURL:()=>'blob:x',revokeObjectURL(){}},btoa:v=>Buffer.from(v,'binary').toString('base64'),
   setTimeout:(cb,ms)=>{if(!(ms>=6000))queueMicrotask(cb);return 1;},clearTimeout:()=>{},setInterval:()=>1,clearInterval:()=>{}});
  vm.runInContext(script,context);
@@ -282,9 +292,9 @@ async function saveScenario(language){
  }
  const fileOf=(name,bytes)=>{const blob=new Blob([Buffer.from(bytes)]);return{name,size:blob.size,lastModified:1,slice:(a,b)=>blob.slice(a,b)};};
  const zip=fileOf('mi partida.zip',[0x50,0x4B,0x03,0x04,...Array(60).fill(7)]);
- const context=vm.createContext({document:{getElementById:element,createElement:make,documentElement:{},body:{classList:{toggle(){},add(){},remove(){}},append(){}}},navigator:{language},location:{search:'',hash:''},URLSearchParams,TextEncoder,Uint8Array,Uint32Array,DataView,
+ const context=vm.createContext({Blob:MemoryBlob,document:{getElementById:element,createElement:make,documentElement:{},body:{classList:{toggle(){},add(){},remove(){}},append(){}}},navigator:{language},location:{search:'',hash:''},URLSearchParams,TextEncoder,Uint8Array,Uint32Array,DataView,
   performance,XMLHttpRequest:XHR,fetch,URL:{createObjectURL:()=>'blob:x',revokeObjectURL(){}},btoa:v=>Buffer.from(v,'binary').toString('base64'),
-  setTimeout:(cb,ms)=>{if(!(ms>=6000))queueMicrotask(cb);return 1;},clearTimeout:()=>{},setInterval:callback=>{poll=callback;return 1;},clearInterval:()=>{}});
+  setTimeout:(cb,ms)=>{if(!(ms>=6000))queueMicrotask(cb);return 1;},clearTimeout:()=>{},setInterval:(callback,every)=>{if(every!==2000)poll=callback;return 1;},clearInterval:()=>{}});
  vm.runInContext(script,context);
  element('code').value='1234';await element('pair').listeners.submit({preventDefault(){}});
  await delay();click(element('games').children[0]);await delay();
@@ -362,9 +372,9 @@ async function shadersScenario(language){
  }
  const fileOf=(name,bytes)=>{const blob=new Blob([Buffer.from(bytes)]);return{name,size:blob.size,lastModified:1,slice:(a,b)=>blob.slice(a,b)};};
  const list=fileOf('Mis Shaders.bin',[...Buffer.from('yuzucach'),1,0,0,0,...Array(50).fill(7)]);
- const context=vm.createContext({document:{getElementById:element,createElement:make,documentElement:{},body:{classList:{toggle(){},add(){},remove(){}},append(){}}},navigator:{language},location:{search:'',hash:''},URLSearchParams,TextEncoder,Uint8Array,Uint32Array,DataView,
+ const context=vm.createContext({Blob:MemoryBlob,document:{getElementById:element,createElement:make,documentElement:{},body:{classList:{toggle(){},add(){},remove(){}},append(){}}},navigator:{language},location:{search:'',hash:''},URLSearchParams,TextEncoder,Uint8Array,Uint32Array,DataView,
   performance,XMLHttpRequest:XHR,fetch,URL:{createObjectURL:()=>'blob:x',revokeObjectURL(){}},btoa:v=>Buffer.from(v,'binary').toString('base64'),
-  setTimeout:(cb,ms)=>{if(!(ms>=6000))queueMicrotask(cb);return 1;},clearTimeout:()=>{},setInterval:callback=>{poll=callback;return 1;},clearInterval:()=>{}});
+  setTimeout:(cb,ms)=>{if(!(ms>=6000))queueMicrotask(cb);return 1;},clearTimeout:()=>{},setInterval:(callback,every)=>{if(every!==2000)poll=callback;return 1;},clearInterval:()=>{}});
  vm.runInContext(script,context);
  element('code').value='1234';await element('pair').listeners.submit({preventDefault(){}});
  await delay();click(element('games').children[0]);await delay();
@@ -420,7 +430,7 @@ async function amiiboScenario(language,empty=false){
   throw Error('unexpected amiibo request '+url);
  };
  const fileOf=(name,size)=>({name,size,arrayBuffer:async()=>new ArrayBuffer(size)});
- const context=vm.createContext({document:{getElementById:element,createElement:make,documentElement:{},body:{classList:{toggle(){},add(){},remove(){}},append(){}}},navigator:{language},location:{search:'',hash:''},URLSearchParams,TextEncoder,Uint8Array,Uint32Array,DataView,
+ const context=vm.createContext({Blob:MemoryBlob,document:{getElementById:element,createElement:make,documentElement:{},body:{classList:{toggle(){},add(){},remove(){}},append(){}}},navigator:{language},location:{search:'',hash:''},URLSearchParams,TextEncoder,Uint8Array,Uint32Array,DataView,
   performance,fetch,URL:{createObjectURL:()=>'blob:x',revokeObjectURL(){}},btoa:v=>Buffer.from(v,'binary').toString('base64'),
   setTimeout:(cb,ms)=>{if(!(ms>=6000))queueMicrotask(cb);return 1;},clearTimeout:()=>{},setInterval:()=>1,clearInterval:()=>{}});
  vm.runInContext(script,context);
@@ -514,9 +524,9 @@ async function galleryScenario(language,lazy){
   if(request.method==='DELETE'){stored=stored.filter(n=>n!==name);return response(204);}
   return response(200,{whole:name});
  };
- const context=vm.createContext({document:{getElementById:element,createElement:make,documentElement:{},body:{classList:{toggle(){},add(){},remove(){}},append(){}}},navigator:{language},location:{search:'',hash:''},URLSearchParams,TextEncoder,Uint8Array,Uint32Array,DataView,
+ const context=vm.createContext({Blob:MemoryBlob,document:{getElementById:element,createElement:make,documentElement:{},body:{classList:{toggle(){},add(){},remove(){}},append(){}}},navigator:{language},location:{search:'',hash:''},URLSearchParams,TextEncoder,Uint8Array,Uint32Array,DataView,
   performance,fetch,URL:{createObjectURL:()=>{const url='blob:'+ ++urls;live.add(url);return url;},revokeObjectURL:url=>live.delete(url)},btoa:v=>Buffer.from(v,'binary').toString('base64'),
-  setTimeout:(cb,ms)=>{if(!(ms>=6000))queueMicrotask(cb);return 1;},clearTimeout:()=>{},setInterval:cb=>{poll=cb;return 1;},clearInterval:()=>{},
+  setTimeout:(cb,ms)=>{if(!(ms>=6000))queueMicrotask(cb);return 1;},clearTimeout:()=>{},setInterval:(cb,every)=>{if(every!==2000)poll=cb;return 1;},clearInterval:()=>{},
   ...(lazy?{IntersectionObserver:class{constructor(cb){seen=cb;}observe(n){watched.add(n);}unobserve(n){watched.delete(n);}}}:{})});
  vm.runInContext(script,context);
  const settle=async()=>{for(let i=0;i<12;i++)await delay();};
@@ -580,7 +590,7 @@ async function navigationScenario(language){
   const response=data=>({status:200,ok:true,json:async()=>JSON.parse(JSON.stringify(data)),headers:{get:()=>null}});
   const fetch=async url=>url==='/api/v1/pair'?response({session:'test-session'}):url==='/api/v1/status'?response(status):
    url==='/api/v1/library'?response({revision:1,games:[{id:'0100000000010000',name:'Game',removable:true}]}):response({contents:[]});
-  const context=vm.createContext({document:{getElementById:element,createElement:make,documentElement:{},body:{classList:{toggle(){},add(){},remove(){}},append(){}}},navigator:{language},location:{search:'',hash:''},URLSearchParams,TextEncoder,Uint8Array,Uint32Array,DataView,
+  const context=vm.createContext({Blob:MemoryBlob,document:{getElementById:element,createElement:make,documentElement:{},body:{classList:{toggle(){},add(){},remove(){}},append(){}}},navigator:{language},location:{search:'',hash:''},URLSearchParams,TextEncoder,Uint8Array,Uint32Array,DataView,
    performance,fetch,URL:{createObjectURL:()=>'blob:x',revokeObjectURL(){}},btoa:v=>Buffer.from(v,'binary').toString('base64'),
    setTimeout:(cb,ms)=>{if(!(ms>=6000))queueMicrotask(cb);return 1;},clearTimeout:()=>{},setInterval:()=>1,clearInterval:()=>{}});
   vm.runInContext(script,context);
