@@ -3,6 +3,19 @@ SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 SPDX-License-Identifier: GPL-3.0-or-later
 -->
 
+> [!NOTE]
+> **This is a modified copy of [Jadyx](https://github.com/JulianDr14/jadyx), not an official release.** The
+> `turbo` branch adds:
+>
+> - **Faster mod downloads:** GameBanana files come from several of its servers at once, and slow ones are
+>   replaced.
+> - **Uploads from an iPhone** no longer freeze in the Jadyx Portal.
+> - **Any `.nsz`** can be sent with the Portal, solid ones too.
+> - **Updates and DLC in `.nsz`/`.xcz`** import instead of failing their check.
+>
+> Test packages come from [Actions → Fork build](../../actions/workflows/fork-build.yml). Please report
+> problems with them here, not to Jadyx's author. No keys, firmware or games are included or linked.
+
 <p align="center">
   <img src="dist/uwp/Assets/JadyxLogo.png" alt="Jadyx logo" width="128">
 </p>

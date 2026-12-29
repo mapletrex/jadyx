@@ -37,7 +37,7 @@ jobs:
       - name: Portal page
         shell: pwsh
         run: |
-          foreach ($test in 'network-portal-page', 'updater-page') {
+          foreach ($test in 'network-portal-page', 'portal-nsz', 'updater-page') {
               node "tools/xbox/tests/$test.cjs"
               if ($LASTEXITCODE -ne 0) { throw "$test failed" }
           }
@@ -63,6 +63,15 @@ jobs:
           & tools/xbox/tests/run-mod-download-gates.ps1 -Json "$env:RUNNER_TEMP/json/include" -Fmt "$env:RUNNER_TEMP/fmt/include" `
               -OpenSslInclude $env:OPENSSL_INCLUDE -OpenSslLib $env:OPENSSL_LIB 2>&1 | Tee-Object -Variable text
           $text | Where-Object { "$_" -match '^(FAIL|.*: PASS|.* in [\d.]+ s, sent to)' } | ForEach-Object { "::notice title=mod downloads::$_" }
+
+      # The page is one long literal: a compiler that refuses it should do so now, not in an hour.
+      - name: Portal page as C++
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%I in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do call "%%I\VC\Auxiliary\Build\vcvarsall.bat" x64
+          echo #include "jadyx/storage/network_portal_page.h"> page.cpp
+          echo int main(){return Jadyx::PortalWeb::Page.size()^>100000?0:1;}>> page.cpp
+          cl /nologo /EHsc /std:c++20 /utf-8 /I src page.cpp && page.exe
 
       # One real mod from GameBanana, when asked for: outside servers must not fail a build.
       - name: Mod downloads, live
