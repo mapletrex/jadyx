@@ -117,7 +117,7 @@ Error VerifyContent(InspectedContent& content, std::stop_token stop, Progress pr
     for (const auto& item : content.files) total += item.file->GetSize();
     for (const auto& item : content.files) {
         std::array<u8, 32> actual{};
-        if (auto error = Hash(item.file, actual, stop, progress, done, total); error != Error::None)
+        if (auto error = Hash(item.original, actual, stop, progress, done, total); error != Error::None)
             return content.error = error;
         if (actual != item.record.hash) return content.error = Error::HashMismatch;
     }
@@ -161,16 +161,20 @@ Inspection InspectPackage(FileSys::VfsFilesystem& vfs, const std::string& source
         else return {Error::Unsupported, {}};
     }
     if (raw.size() > 4096) return {Error::Invalid, {}};
-    std::map<std::string, VirtualFile> by_id;
+    std::map<std::string, VirtualFile> by_id, originals;
     for (auto f : raw) {
         if (stop.stop_requested()) return {Error::Cancelled, {}};
         auto name = f->GetName();
         std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return std::tolower(c); });
-        // A block-compressed NCA reads as the NCA it was made from; its hash still binds it.
+        // A block-compressed NCA is read decrypted, which its hash does not bind and a copy could not
+        // be: those use the NCA it was made from.
         // Solid NCZ has no random access, so the game could not read it either.
         if (name.ends_with(".ncz") && name.size() == 36) {
-            f = Core::Crypto::IsBlockCompressedNCZ(f) ? Core::Crypto::DecompressNCZ(f, name.substr(0, 32) + ".nca") : nullptr;
-            if (!f) return {Error::Unsupported, {}};
+            if (!Core::Crypto::IsBlockCompressedNCZ(f)) return {Error::Unsupported, {}};
+            auto original = Core::Crypto::DecompressNCZForInstall(f, name.substr(0, 32) + ".nca");
+            f = Core::Crypto::DecompressNCZ(f, name.substr(0, 32) + ".nca");
+            if (!f || !original) return {Error::Unsupported, {}};
+            originals.emplace(name.substr(0, 32), std::move(original));
             name = f->GetName();
         }
         if (name.ends_with(".nca") && name.size() >= 36) {
@@ -229,7 +233,9 @@ Inspection InspectPackage(FileSys::VfsFilesystem& vfs, const std::string& source
                 }
                 payload |= record.type == (r.kind == Kind::Update ? ContentRecordType::Program : ContentRecordType::Data);
                 rights.insert(nca.GetRightsId());
-                content.files.push_back({record, found->second, program});
+                const auto original = originals.find(found->first);
+                content.files.push_back({record, found->second, program,
+                                         original == originals.end() ? found->second : original->second});
                 r.bytes += record.GetSize();
                 if (record.type == ContentRecordType::Control && nca.GetRomFS()) {
                     const auto control_dir = ExtractRomFS(nca.GetRomFS());

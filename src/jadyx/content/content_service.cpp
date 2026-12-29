@@ -95,7 +95,7 @@ Error InstallObject(const ContentStore& store, FileSys::VfsFilesystem& vfs, Insp
         if (!dir) return fail(Error::Io);
         FileSys::RegisteredCache cache{dir};
         std::vector<FileSys::VirtualFile> files;
-        for (const auto& item : content.files) files.push_back(item.file);
+        for (const auto& item : content.files) files.push_back(item.original);
         if (cache.InstallContentSet(*content.cnmt, content.meta, files, copy) != FileSys::InstallResult::Success)
             return fail(copy_error);
         for (const auto& ticket : content.tickets) {

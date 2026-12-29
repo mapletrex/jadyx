@@ -294,6 +294,75 @@ private:
     u64 nca_size{};
 };
 
+// The NCA an NCZ was made from, byte for byte: the body with its CTR sections encrypted again. Its
+// hash is the one the CNMT names, and a copy of it is an NCA like any other. Playing does not need
+// it (see BlockNczFile::HasDecryptedSections).
+class OriginalNcaFile final : public FileSys::VfsFile {
+public:
+    OriginalNcaFile(std::string name_, FileSys::VirtualFile plain_, std::vector<Section> sections_)
+        : name{std::move(name_)}, plain{std::move(plain_)}, sections{std::move(sections_)} {}
+
+    std::string GetName() const override { return name; }
+    std::size_t GetSize() const override { return plain->GetSize(); }
+    bool Resize(std::size_t) override { return false; }
+    FileSys::VirtualDir GetContainingDirectory() const override { return nullptr; }
+    bool IsWritable() const override { return false; }
+    bool IsReadable() const override { return true; }
+
+    std::size_t Read(u8* data, std::size_t len, std::size_t off) const override {
+        const std::size_t got = plain->Read(data, len, off);
+        const u64 end = off + got;
+        // Sections are sorted by offset; the first one that ends after the read begins.
+        auto it = std::lower_bound(sections.begin(), sections.end(), static_cast<u64>(off),
+                                   [](const Section& s, u64 p) {
+                                       return static_cast<u64>(s.offset) + static_cast<u64>(s.size) <= p;
+                                   });
+        for (; it != sections.end() && static_cast<u64>(it->offset) < end; ++it) {
+            if (!it->Ctr()) continue;
+            const u64 begin = std::max({static_cast<u64>(it->offset), HeaderSize, static_cast<u64>(off)});
+            const u64 stop = std::min(static_cast<u64>(it->offset) + static_cast<u64>(it->size), end);
+            if (begin < stop) Encrypt(*it, data + (begin - off), stop - begin, begin);
+        }
+        return got;
+    }
+
+    std::size_t Write(const u8*, std::size_t, std::size_t) override { return 0; }
+    bool Rename(std::string_view) override { return false; }
+
+private:
+    static void Encrypt(const Section& s, u8* data, u64 size, u64 pos) {
+        AESCipher<Key128> cipher{s.key, Mode::CTR};
+        Key128 iv{};
+        if (const u64 skip = pos % 16; skip != 0) {
+            // The counter moves in whole blocks: run the first one from its start.
+            std::array<u8, 16> block{};
+            const u64 n = std::min<u64>(16 - skip, size);
+            std::memcpy(block.data() + skip, data, n);
+            SetIv(iv, s.counter, pos);
+            cipher.SetIV(iv);
+            cipher.Transcode(block.data(), block.size(), block.data(), Op::Encrypt);
+            std::memcpy(data, block.data() + skip, n);
+            data += n;
+            pos += n;
+            size -= n;
+        }
+        // OpenSSL takes an int: large reads go in parts of whole blocks.
+        while (size != 0) {
+            const u64 n = std::min<u64>(size, u64{64} * Chunk);
+            SetIv(iv, s.counter, pos);
+            cipher.SetIV(iv);
+            cipher.Transcode(data, n, data, Op::Encrypt);
+            data += n;
+            pos += n;
+            size -= n;
+        }
+    }
+
+    const std::string name;
+    const FileSys::VirtualFile plain;
+    const std::vector<Section> sections;
+};
+
 // Solid NCZ: one zstd stream over the whole body. Decoded incrementally into memory, up to the
 // requested offset, so sequential install reads are O(n) instead of O(n^2).
 class SolidNczFile final : public FileSys::VfsFile {
@@ -466,7 +535,12 @@ FileSys::VirtualFile DecompressNCZ(const FileSys::VirtualFile& f, std::string_vi
 
 FileSys::VirtualFile DecompressNCZForInstall(const FileSys::VirtualFile& f,
                                              std::string_view name) {
-    return OpenNcz(f, name, /*allow_solid=*/true);
+    auto file = OpenNcz(f, name, /*allow_solid=*/true);
+    if (!file || !file->HasDecryptedSections()) return file; // Solid NCZ is encrypted as it is decoded.
+    u64 ps = 0;
+    auto parsed = ParseHeader(f, ps);
+    if (!parsed) return nullptr;
+    return std::make_shared<OriginalNcaFile>(std::string{name}, std::move(file), std::move(parsed->first));
 }
 
 } // namespace Core::Crypto
