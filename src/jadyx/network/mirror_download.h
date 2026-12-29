@@ -5,7 +5,8 @@
 // Downloads one file from several servers that hold the same copy. GameBanana sends each download to
 // one of about twenty file servers, and at any moment some of them give 100 KB/s while others give
 // 10 MB/s. So a few connections each fetch pieces of the file, the first ones from different
-// servers; a connection that turns out slow hands the rest of its piece to a better server.
+// servers. One that turns out slow goes on with its piece at a better server, and one with nothing
+// left to do takes over part of the piece that would end last.
 //
 // Pieces are given to the caller in order, so what is on disk is always a plain beginning of the
 // file: it resumes, and is hashed as it grows, like a download over one connection. Only standard
@@ -38,12 +39,22 @@ struct RangeAnswer {
     std::unique_ptr<RangeStream> stream; ///< With a 206.
 };
 
+/// One of the parallel connections, used from one thread, an answer at a time. Asking the same
+/// server again after a body read to its end should reuse what is open: a new connection costs
+/// several round trips and starts slowly.
+class RangeConnection {
+public:
+    virtual ~RangeConnection() = default;
+    /// GET with "Range: bytes=first-last".
+    virtual RangeAnswer Open(const std::string& url, std::uint64_t first, std::uint64_t last,
+                             std::stop_token stop) = 0;
+};
+
 class RangeTransport {
 public:
     virtual ~RangeTransport() = default;
-    /// GET with "Range: bytes=first-last". Called from several threads at once.
-    virtual RangeAnswer Open(const std::string& url, std::uint64_t first, std::uint64_t last,
-                             std::stop_token stop) = 0;
+    /// Called from several threads at once.
+    virtual std::unique_ptr<RangeConnection> Connect() = 0;
     /// Around everything a connection's thread does (its COM apartment).
     virtual void EnterThread() {}
     virtual void LeaveThread() {}
@@ -51,11 +62,11 @@ public:
 
 struct MirrorOptions {
     unsigned connections = 4;             ///< At once, over all servers.
-    std::size_t piece = 4u << 20;         ///< Bytes per request.
-    unsigned window = 12;                 ///< Pieces in memory at most.
+    std::size_t first_piece = 2u << 20;   ///< Bytes of a connection's first request.
+    std::size_t largest_piece = 16u << 20; ///< Later ones are about three seconds' worth, up to this.
+    std::size_t memory = 64u << 20;       ///< Pieces held at most, waiting for an earlier one.
     unsigned servers = 8;                 ///< Servers tried at most.
-    std::uint64_t slow = 1u << 20;        ///< Bytes/s under which an untried server is worth a try.
-    double judge_after = 2.5;             ///< Seconds before a connection's speed is judged.
+    double slow = 1u << 20;               ///< Bytes/s under which an untried server is worth a try.
 };
 
 enum class MirrorResult : std::uint8_t {

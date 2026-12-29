@@ -6,6 +6,7 @@ import hashlib, http.server, pathlib, random, subprocess, sys, tempfile, threadi
 payload = random.Random(1).randbytes(24_000_003)
 md5 = hashlib.md5(payload).hexdigest()
 requests = []
+connections = []
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -13,6 +14,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def log_message(self, *args):
         pass
+
+    def setup(self):
+        super().setup()
+        connections.append(self.server.name)
 
     def do_GET(self):
         kind, speed = self.server.kind, self.server.speed
@@ -75,6 +80,7 @@ def run(name, servers, expected="done", have=0, stop=0, digest=md5, longest=60):
     site = Server("site")
     site.sends_to = servers[0].url
     requests.clear()
+    connections.clear()
     with tempfile.TemporaryDirectory() as folder:
         part = pathlib.Path(folder) / "file.part"
         if have:
@@ -103,6 +109,10 @@ def run(name, servers, expected="done", have=0, stop=0, digest=md5, longest=60):
 slow, fast = ("ok", 150), ("ok", 12000)
 run("a slow server first", [slow, slow, fast, ("ok", 100)], longest=30)  # Alone: 160 s.
 run("the same, already fast", [fast, fast])
+run("one server: its connections are reused", [("ok", 1500)], longest=30)
+asked, opened = [[x if isinstance(x, str) else x[0] for x in xs].count("s0") for xs in (requests, connections)]
+print(f"  {asked} requests over {opened} connections", flush=True)
+assert opened < asked, "a connection that is still open is used again"
 run("resumes", [slow, fast], have=9_999_999)
 assert not any(r and r.startswith("bytes=0-") for name, r in requests), "nothing is asked for twice"
 run("one drops, one stalls, one lacks it", [("stall", 5000), ("drop", 5000), ("404",), fast], longest=45)

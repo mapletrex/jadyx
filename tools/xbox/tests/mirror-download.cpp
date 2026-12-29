@@ -37,22 +37,29 @@ public:
     std::map<std::string, Behaviour> behaviour;
     std::mutex mutex;
     std::map<std::string, std::size_t> sent;
-    unsigned open{}, most{};
+    unsigned open{}, most{}, asked{};
 
-    RangeAnswer Open(const std::string& url, std::uint64_t first, std::uint64_t last, std::stop_token) override {
-        const auto& server = behaviour.at(url);
-        if (server.status != 206) return {server.status, 0, 0, nullptr};
-        {
-            const std::scoped_lock lock{mutex};
-            most = std::max(most, ++open);
-        }
-        return {206, first, server.claimed_size ? server.claimed_size : file.size(),
-                std::make_unique<Body>(*this, url, server, first, last + 1)};
-    }
+    std::unique_ptr<RangeConnection> Connect() override { return std::make_unique<Line>(*this); }
 
     const std::string file;
 
 private:
+    struct Line final : RangeConnection {
+        explicit Line(Servers& servers_) : servers{servers_} {}
+        RangeAnswer Open(const std::string& url, std::uint64_t first, std::uint64_t last, std::stop_token) override {
+            const auto& server = servers.behaviour.at(url);
+            if (server.status != 206) return {server.status, 0, 0, nullptr};
+            {
+                const std::scoped_lock lock{servers.mutex};
+                servers.most = std::max(servers.most, ++servers.open);
+                ++servers.asked;
+            }
+            return {206, first, server.claimed_size ? server.claimed_size : servers.file.size(),
+                    std::make_unique<Body>(servers, url, server, first, last + 1)};
+        }
+        Servers& servers;
+    };
+
     struct Body final : RangeStream {
         Body(Servers& servers_, std::string url_, Behaviour server_, std::uint64_t at_, std::uint64_t end_)
             : servers{servers_}, url{std::move(url_)}, server{server_}, at{at_}, end{end_} {}
@@ -64,7 +71,9 @@ private:
             if (stop.stop_requested() || (server.drop_after && given >= server.drop_after)) return -1;
             const auto step = std::max<std::size_t>(1, static_cast<std::size_t>(server.speed * 0.02));
             const auto count = static_cast<std::size_t>(std::min<std::uint64_t>({size, step, end - at}));
-            std::this_thread::sleep_for(std::chrono::duration<double>(static_cast<double>(count) / server.speed));
+            // By the clock: many short sleeps add up to more on Windows.
+            due += std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(static_cast<double>(count) / server.speed));
+            std::this_thread::sleep_until(due);
             std::memcpy(out, servers.file.data() + at, count);
             at += count;
             given += count;
@@ -77,6 +86,7 @@ private:
         const Behaviour server;
         std::uint64_t at, end;
         std::size_t given{};
+        Clock::time_point due = Clock::now();
     };
 };
 
@@ -93,8 +103,7 @@ Outcome Run(Servers& servers, std::uint64_t from = 0, std::stop_token stop = {},
     Outcome outcome;
     outcome.got = servers.file.substr(0, from);
     MirrorOptions options;
-    options.piece = 1u << 20;
-    options.judge_after = 0.3;
+    options.first_piece = 1u << 20;
     options.slow = 4u << 20;
     std::uint64_t last = 0;
     const auto start = Clock::now();
@@ -133,6 +142,22 @@ int main() {
         Check(outcome.result == MirrorResult::Done && outcome.got == file, "slow server");
         Check(outcome.seconds < 8 && outcome.report.best == "c" && outcome.report.switched > 0, "it moved to the fast one");
         Check(servers.sent["c"] > file.size() * 8 / 10, "the fast one did the work");
+    }
+    {
+        // Every server but the last one is slow and stays so: its part of the file must not hold up
+        // the rest, and what the slow ones began is finished by the fast one.
+        Servers servers{file};
+        servers.behaviour = {{"a", {60e3}}, {"b", {80e3}}, {"c", {100e3}}, {"d", {8e6}}};
+        const auto outcome = Run(servers);
+        Check(outcome.result == MirrorResult::Done && outcome.got == file && outcome.seconds < 6, "nothing waits for a slow end");
+    }
+    {
+        // Several good ones: large pieces, few requests, and all of them at work until the end.
+        Servers servers{file};
+        servers.behaviour = {{"a", {3e6}}, {"b", {3e6}}, {"c", {3e6}}, {"d", {3e6}}};
+        const auto outcome = Run(servers);
+        Check(outcome.result == MirrorResult::Done && outcome.got == file && outcome.seconds < 5, "faster than one connection, which takes 8 s");
+        Check(servers.asked < 24, "without a request too many");
     }
     {
         Servers servers{file};

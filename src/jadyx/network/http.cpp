@@ -359,15 +359,14 @@ namespace {
 /// The body of a range answer. Reads what has arrived, like Download.
 class WebRangeStream final : public RangeStream {
 public:
-    WebRangeStream(HttpClient client_, HttpResponseMessage response_,
-                   winrt::Windows::Storage::Streams::IInputStream stream_)
-        : client{std::move(client_)}, response{std::move(response_)}, stream{std::move(stream_)} {}
+    WebRangeStream(HttpResponseMessage response_, winrt::Windows::Storage::Streams::IInputStream stream_,
+                   std::uint64_t left_)
+        : response{std::move(response_)}, stream{std::move(stream_)}, left{left_} {}
     ~WebRangeStream() override {
         try {
-            // Closing drops the connection when a server is left in the middle of a piece.
+            // Read to its end, the connection stays open for the next request; else this drops it.
             stream.Close();
             response.Close();
-            client.Close();
         } catch (const winrt::hresult_error&) {
         }
     }
@@ -379,6 +378,8 @@ public:
             const auto chunk = read.GetResults();
             const auto length = std::min(chunk.Length(), wanted);
             std::memcpy(out, chunk.data(), length);
+            left -= std::min<std::uint64_t>(left, length);
+            if (length > 0 && left == 0) SeeEnd(stop);
             return length;
         } catch (const winrt::hresult_error&) {
             return -1;
@@ -386,9 +387,17 @@ public:
     }
 
 private:
-    HttpClient client;
+    /// All of it is here; reading the end as well is what frees the connection for another request.
+    void SeeEnd(std::stop_token stop) {
+        try {
+            Await(stream.ReadAsync(buffer, 1, InputStreamOptions::Partial), stop, std::chrono::seconds{1});
+        } catch (const winrt::hresult_error&) {
+        }
+    }
+
     HttpResponseMessage response;
     winrt::Windows::Storage::Streams::IInputStream stream;
+    std::uint64_t left; ///< Bytes of the body still to come.
     Buffer buffer{256u << 10};
 };
 
@@ -411,39 +420,47 @@ bool ReadContentRange(const HttpResponseMessage& response, std::uint64_t& first,
     return true;
 }
 
-class WebRangeTransport final : public RangeTransport {
+/// One client for as long as the connection is needed: it reuses what is open to the same server.
+class WebRangeConnection final : public RangeConnection {
 public:
+    WebRangeConnection() {
+        filter.AllowAutoRedirect(false); // These URLs name their server already.
+        filter.AllowUI(false);
+        filter.CacheControl().ReadBehavior(Filters::HttpCacheReadBehavior::NoCache);
+        filter.CacheControl().WriteBehavior(Filters::HttpCacheWriteBehavior::NoCache);
+        // HTTP/2 would put the pieces of one server on one connection.
+        filter.MaxVersion(HttpVersion::Http11);
+        client = HttpClient{filter};
+        client.DefaultRequestHeaders().UserAgent().TryParseAdd(L"Jadyx-mods/1.0");
+    }
+
     RangeAnswer Open(const std::string& url, std::uint64_t first, std::uint64_t last,
                      std::stop_token stop) override {
         RangeAnswer answer;
         try {
-            Filters::HttpBaseProtocolFilter filter;
-            filter.AllowAutoRedirect(false); // These URLs name their server already.
-            filter.AllowUI(false);
-            filter.CacheControl().ReadBehavior(Filters::HttpCacheReadBehavior::NoCache);
-            filter.CacheControl().WriteBehavior(Filters::HttpCacheWriteBehavior::NoCache);
-            // HTTP/2 would put the pieces of one server on one connection.
-            filter.MaxVersion(HttpVersion::Http11);
-            HttpClient client{filter};
-            client.DefaultRequestHeaders().UserAgent().TryParseAdd(L"Jadyx-mods/1.0");
             const auto response = SendRange(client, url, first, last, stop, MirrorPatience);
             if (!response) return answer;
-            const auto status = static_cast<int>(response.StatusCode());
-            if (response.StatusCode() == HttpStatusCode::PartialContent) {
-                if (!ReadContentRange(response, answer.first, answer.total)) {
-                    answer.status = status;
-                    return answer;
-                }
+            if (response.StatusCode() == HttpStatusCode::PartialContent &&
+                ReadContentRange(response, answer.first, answer.total)) {
                 const auto open = response.Content().ReadAsInputStreamAsync();
                 if (!Await(open, stop, MirrorPatience)) return {};
-                answer.stream = std::make_unique<WebRangeStream>(client, response, open.GetResults());
+                answer.stream = std::make_unique<WebRangeStream>(response, open.GetResults(), last - first + 1);
             }
-            answer.status = status;
+            answer.status = static_cast<int>(response.StatusCode());
         } catch (const winrt::hresult_error&) {
             return {};
         }
         return answer;
     }
+
+private:
+    Filters::HttpBaseProtocolFilter filter;
+    HttpClient client{nullptr};
+};
+
+class WebRangeTransport final : public RangeTransport {
+public:
+    std::unique_ptr<RangeConnection> Connect() override { return std::make_unique<WebRangeConnection>(); }
     void EnterThread() override { winrt::init_apartment(winrt::apartment_type::multi_threaded); }
     void LeaveThread() override { winrt::uninit_apartment(); }
 };
