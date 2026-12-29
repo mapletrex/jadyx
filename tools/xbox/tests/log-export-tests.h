@@ -46,7 +46,8 @@ void LogExportTests(Jadyx::NetworkPortal& portal,httplib::Client& client,
     const bool streaming=early_grant.at("streaming").get<bool>();
     auto streamed=client.Get(early_grant.at("download").get<std::string>());
     Check(Status(streamed)==200,"download followed from the start of the export");
-    Check(!streaming||streamed->get_header_value("Transfer-Encoding")=="chunked","streamed while compressing");
+    // The export may end between the grant and the request: then it is a whole file.
+    Check(!streaming||streamed->get_header_value("Transfer-Encoding")=="chunked"||streamed->has_header("ETag"),"streamed while compressing");
     const auto wait=[&] {
         Json value;
         const auto deadline=std::chrono::steady_clock::now()+15s;

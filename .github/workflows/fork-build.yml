@@ -76,12 +76,14 @@ jobs:
           git clone -q --depth 1 -b v1.5.7 https://github.com/facebook/zstd "$dep/zstd"
           $vs = & "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe" -latest -products * -property installationPath
           $out = 'build-uwp/test-results/network-portal'
-          New-Item -ItemType Directory -Force "$out/z" | Out-Null
+          New-Item -ItemType Directory -Force "$out/z", "$out/strict" | Out-Null
           $storage = 'network_portal', 'log_export', 'nsp_upload', 'solid_nsz', 'system_upload' | ForEach-Object { "src/jadyx/storage/$_.cpp" }
           Set-Content -Encoding ascii "$out/build.cmd" @(
               '@echo off', "call `"$vs\VC\Auxiliary\Build\vcvarsall.bat`" x64",
               "cl /nologo /O2 /MD /MP /c /DZSTD_DISABLE_ASM `"$dep\zstd\lib\common\*.c`" `"$dep\zstd\lib\compress\*.c`" `"$dep\zstd\lib\decompress\*.c`" /Fo:$out/z/ || exit /b 1",
               "cl /nologo /O2 /MD /W3 /std:c++20 /EHsc /utf-8 /Zc:preprocessor /DNOMINMAX /DWIN32_LEAN_AND_MEAN /D_WIN32_WINNT=0x0A00 /I src /I `"$dep/httplib`" /I `"$dep/json/include`" /I `"$env:OPENSSL_INCLUDE`" /I `"$dep/zstd/lib`" tools/xbox/tests/network-portal.cpp $($storage -join ' ') /Fo:$out/ /Fe:$out/network-portal.exe /link $out/z/*.obj `"$env:OPENSSL_LIB`" `"$($env:OPENSSL_LIB -replace 'libcrypto','libssl')`" ws2_32.lib iphlpapi.lib crypt32.lib bcrypt.lib user32.lib advapi32.lib WindowsApp.lib || exit /b 1",
+              # What the app's own build treats as errors (src/CMakeLists.txt): found here, not in half an hour.
+              "cl /nologo /c /O2 /MD /W4 /WX- /we4189 /we4265 /we4388 /we4389 /we4456 /we4457 /we4458 /we4459 /we4505 /we5038 /we5233 /we5245 /wd4100 /external:anglebrackets /external:W0 /std:c++20 /EHsc /utf-8 /Zc:preprocessor /DNOMINMAX /DWIN32_LEAN_AND_MEAN /D_WIN32_WINNT=0x0A00 /I src /external:I `"$dep/httplib`" /external:I `"$dep/json/include`" /external:I `"$env:OPENSSL_INCLUDE`" /external:I `"$dep/zstd/lib`" $($storage -join ' ') src/jadyx/network/mirror_download.cpp /Fo:$out/strict/ || exit /b 1",
               "$out\network-portal.exe".Replace('/', '\'))
           & "$env:SystemRoot/System32/cmd.exe" /d /c "$out\build.cmd".Replace('/', '\') 2>&1 | Tee-Object -Variable text
           $code = $LASTEXITCODE
