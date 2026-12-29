@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -216,6 +217,38 @@ inline void Merge(std::vector<Record>& old, std::span<const Record> recent) {
     }
 }
 
+/// Adds `recent` to the profile at `path`, or starts one there. The old file stays until the new one
+/// is complete. An empty string, or why it was not written.
+inline std::string MergeIntoFile(const std::filesystem::path& path, const Layout& layout, std::uint64_t title,
+                                 const BuildId& build, std::uint32_t core, std::vector<Record>& records,
+                                 std::span<const Record> recent) {
+    std::error_code ec;
+    if (records.empty()) {
+        const auto bytes = std::filesystem::file_size(path, ec);
+        if (!ec) {
+            std::ifstream file{path, std::ios::binary};
+            // Only unreadable now: never replaced by the little learned since.
+            if (!file) return "previous profile not readable, retained";
+            // A damaged or foreign file is learned again, as at boot.
+            (void)Read(file, bytes, layout, title, build, core, records);
+        }
+    }
+    Merge(records, recent);
+    std::filesystem::create_directories(path.parent_path(), ec);
+    if (ec) return "directory unavailable: " + ec.message();
+    auto temp = path;
+    temp += ".tmp";
+    std::ofstream file{temp, std::ios::binary | std::ios::trunc};
+    const bool written = Write(file, layout, title, build, core, records);
+    file.flush();
+    const bool flushed = bool(file);
+    file.close();
+    if (!written || !flushed || file.fail()) return "write failed, previous profile retained";
+    // Replace only after a complete close. No delete-before-rename gap.
+    std::filesystem::rename(temp, path, ec);
+    return ec ? "replacement failed: " + ec.message() : std::string{};
+}
+
 enum class WarmStatus : std::uint8_t { RecordOnly, Budget, Rejected, Accepted };
 
 // Shared immutable indexes once CPU owners start. Identity-checked records only;
@@ -395,6 +428,34 @@ struct Profile {
         });
         return plan;
     }
+
+    /// After the warm pass the learned blocks are only needed to be saved, and the file has them:
+    /// a large game's 400k a core and the index across cores held some 60 MiB for the whole
+    /// session. From here on every block counts as unlearned in the statistics.
+    void Settle() {
+        std::vector<Record>{}.swap(loaded);
+        std::vector<Record>{}.swap(shared);
+        std::vector<WarmStatus>{}.swap(status);
+        std::vector<WarmStatus>{}.swap(shared_status);
+        catalog.reset();
+    }
+
+    /// The blocks observed since the last call, for the thread that observes: after one minute, then
+    /// twice as long each time up to eight, since a game learns most of it at the start and each
+    /// save writes the whole file. Gameplay samples are left for the final save, which would count
+    /// them twice.
+    std::vector<Record> TakeUnsaved(std::chrono::steady_clock::time_point now) {
+        if (last_taken == std::chrono::steady_clock::time_point{}) last_taken = now;
+        if (now - last_taken < unsaved_wait || taken >= observed.size()) return {};
+        unsaved_wait = std::min(unsaved_wait * 2, std::chrono::seconds{480});
+        std::vector<Record> tail(observed.begin() + static_cast<std::ptrdiff_t>(taken), observed.end());
+        taken = observed.size();
+        last_taken = now;
+        return tail;
+    }
+    std::chrono::steady_clock::time_point last_taken{};
+    std::chrono::seconds unsaved_wait{60};
+    std::size_t taken{}; ///< Of `observed`.
 
     Miss Classify(const Record& relative) const {
         const auto found = std::lower_bound(loaded.begin(), loaded.end(), relative.descriptor,

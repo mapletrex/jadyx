@@ -436,6 +436,9 @@ archivos de caché (`d3d12.bin` v1, `d3d12_hot.bin` v1) ni la regla de no omitir
 4. **Nivel holgado en residencia**: con más de 1,5 GiB libres un PSO ocioso no se
    libera (`KEEP_IDLE_FRAMES`); por debajo, la política anterior (3 min/10 s/1 s).
    La línea coincide con la del prewarm, así que uno nunca deshace al otro.
+   Por debajo, el prewarm solo sigue (`TightPrewarmPolicy`) si `PipelineReleaseProbe` ya midió que
+   liberar PSO no devuelve commit, hasta 768 MiB libres, y termina para la sesión si el commit sin
+   dueño crece 96 MiB o un PSO se queda sin memoria.
 5. **Capacidades en el log**: flags de `D3D12_FEATURE_SHADER_CACHE`, `ID3D12Device1` e
    `ID3D12Device9` (sólo `QueryInterface`/consulta). Es el gate previo a evaluar
    `ID3D12PipelineLibrary` en Series; `GetCachedBlob` sigue prohibido.

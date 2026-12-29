@@ -113,6 +113,29 @@ void TestReleaseProbe() {
     assert(trickle.GetVerdict() == V::DoesNotPay && trickle.Probed() == Probe::PROBE_PSOS);
 }
 
+void TestTightPrewarm() {
+    using T = TightPrewarmPolicy;
+    constexpr std::uint64_t used = limit - 1000 * M;
+    // Only once releasing is known to free nothing, with a known limit and commit.
+    T policy;
+    assert(!policy.May(used, limit, 500 * M, true, false, false));
+    assert(!policy.May(used, limit, 500 * M, false, true, false));
+    assert(!policy.May(used, 0, 500 * M, true, true, false));
+    assert(policy.May(used, limit, 500 * M, true, true, false));
+    // Under the floor it waits, and goes on when there is room again.
+    assert(!policy.May(limit - T::MIN_FREE, limit, 500 * M, true, true, false));
+    assert(!policy.May(limit + M, limit, 500 * M, true, true, false));
+    assert(policy.May(used, limit, 450 * M, true, true, false));
+    // Growth counts from the lowest commit seen; past the limit it ends for good.
+    assert(policy.May(used, limit, 450 * M + T::MAX_GROWTH, true, true, false));
+    assert(!policy.May(used, limit, 451 * M + T::MAX_GROWTH, true, true, false));
+    assert(!policy.May(used, limit, 450 * M, true, true, false));
+    // A PSO that ran out of memory ends it too.
+    T failed;
+    assert(!failed.May(used, limit, 500 * M, true, true, true));
+    assert(!failed.May(used, limit, 500 * M, true, true, false));
+}
+
 void TestLatencyHistogram() {
     using H = LatencyHistogram;
     // Buckets: exact below 8 us, quarter octaves above; every value inside its bucket's bounds.
@@ -228,6 +251,7 @@ int main() {
     TestIdleFrames();
     TestPrewarmGate();
     TestReleaseProbe();
+    TestTightPrewarm();
     TestHotSet();
     TestLatencyHistogram();
     std::cout << "PASS: idle limits and prewarm gate by headroom, the PSO release probe, hot "
