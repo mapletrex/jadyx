@@ -25,7 +25,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  FORK_VERSION: "0.4.5.1"
+  # Jadyx 0.4.5 plus this fork's build. An installed app is only replaced by a higher number, and
+  # Jadyx's own next version is higher than all of these.
+  FORK_VERSION: "0.4.5.${{ github.run_number }}"
 
 jobs:
   checks:
