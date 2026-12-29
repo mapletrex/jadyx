@@ -1,0 +1,164 @@
+# SPDX-FileCopyrightText: Copyright 2026 Jadyx Project
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Builds this fork's `turbo` branch without the project's signing secrets. Every push first runs
+# the quick checks (minutes), then the full build (build.yml, as releases are built), then packs two
+# apps from the same jadyx.exe, signed with a certificate made for that run:
+#   Jadyx-Canary  installs next to Jadyx, with its own settings, to see that the build starts;
+#   Jadyx-Turbo   the same identity as Jadyx: it updates an installed one and keeps its data.
+# These are test packages of a modified Jadyx, not official releases.
+
+name: Fork build
+
+on:
+  push:
+    branches: [turbo]
+    paths-ignore: ["docs/**", "**/*.md"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-build
+  cancel-in-progress: false
+
+env:
+  FORK_VERSION: "0.4.5.1"
+
+jobs:
+  checks:
+    name: quick checks
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Portal page
+        shell: pwsh
+        run: |
+          foreach ($test in 'network-portal-page', 'updater-page') {
+              node "tools/xbox/tests/$test.cjs"
+              if ($LASTEXITCODE -ne 0) { throw "$test failed" }
+          }
+
+      - name: Libraries for the harnesses
+        shell: pwsh
+        run: |
+          git clone -q --depth 1 -b 12.1.0 https://github.com/fmtlib/fmt "$env:RUNNER_TEMP/fmt"
+          git clone -q --depth 1 -b v3.12.0 https://github.com/nlohmann/json "$env:RUNNER_TEMP/json"
+          $find = { Get-ChildItem "$env:ProgramFiles\OpenSSL*" -Recurse -Filter libcrypto.lib -ErrorAction SilentlyContinue |
+                    Where-Object FullName -Match '\\x64\\MD\\libcrypto\.lib$' | Select-Object -First 1 }
+          $lib = & $find
+          if (-not $lib) { choco install openssl -y --no-progress; $lib = & $find }
+          if (-not $lib) { throw 'No OpenSSL to link the harnesses with' }
+          $root = $lib.FullName -replace '\\lib\\.*$', ''
+          "OPENSSL_LIB=$($lib.FullName)" >> $env:GITHUB_ENV
+          "OPENSSL_INCLUDE=$root\include" >> $env:GITHUB_ENV
+          "$root\bin" >> $env:GITHUB_PATH
+
+      - name: Mod downloads
+        shell: pwsh
+        run: |
+          & tools/xbox/tests/run-mod-download-gates.ps1 -Json "$env:RUNNER_TEMP/json/include" -Fmt "$env:RUNNER_TEMP/fmt/include" `
+              -OpenSslInclude $env:OPENSSL_INCLUDE -OpenSslLib $env:OPENSSL_LIB 2>&1 | Tee-Object -Variable text
+          $text | Where-Object { "$_" -match '^(FAIL|.*: PASS|.* in [\d.]+ s, sent to)' } | ForEach-Object { "::notice title=mod downloads::$_" }
+
+      # One real mod from GameBanana, when asked for: outside servers must not fail a build.
+      - name: Mod downloads, live
+        if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[live]')
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          & build-uwp/test-results/mod-downloads/mods-http.exe live "$env:RUNNER_TEMP/mods-live" 6498 2>&1 | Tee-Object -Variable text
+          $text | ForEach-Object { "::notice title=live::$_" }
+          exit $LASTEXITCODE
+
+  build:
+    needs: checks
+    uses: ./.github/workflows/build.yml
+    with:
+      package: false
+      lto: true
+    secrets: inherit
+
+  package:
+    name: test packages
+    needs: build
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: jadyx-build
+          path: build-uwp/bin
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: spirv-to-dxil
+          path: ${{ runner.temp }}/mesa
+
+      - name: Pack and sign
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          # The key lives only in this run. The subject has to be the manifest's publisher.
+          $cert = New-SelfSignedCertificate -Type Custom -Subject "CN=JadyxDev" -KeyUsage DigitalSignature `
+              -FriendlyName "Jadyx fork test build" -CertStoreLocation Cert:\CurrentUser\My -NotAfter (Get-Date).AddYears(2) `
+              -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3", "2.5.29.19={text}")
+          $pfx = Join-Path $env:RUNNER_TEMP "fork.pfx"
+          $env:JADYX_PFX_PASSWORD = [guid]::NewGuid().ToString("N")
+          Export-PfxCertificate -Cert $cert -FilePath $pfx -Password (ConvertTo-SecureString $env:JADYX_PFX_PASSWORD -AsPlainText -Force) | Out-Null
+          $common = @{
+              Release     = $true
+              PfxPath     = $pfx
+              SpirvToDxil = Join-Path $env:RUNNER_TEMP "mesa\spirv_to_dxil.dll"
+              Version     = $env:FORK_VERSION
+          }
+          $out = New-Item -ItemType Directory -Force out
+          try {
+              & tools\xbox\package-appx.ps1 @common -Canary
+              Copy-Item build-uwp\package\jadyx.appx "out\Jadyx-Canary_$($env:FORK_VERSION)_x64.appx"
+
+              # The same identity as Jadyx, under a name that tells it is not the official build.
+              $manifest = Join-Path $PWD "dist\uwp\AppxManifest.xml"
+              $text = [IO.File]::ReadAllText($manifest)
+              $named = $text.Replace("<DisplayName>Jadyx</DisplayName>", "<DisplayName>Jadyx Turbo</DisplayName>").Replace('DisplayName="Jadyx"', 'DisplayName="Jadyx Turbo"')
+              if ($named.Length -ne $text.Length + 12) { throw "The manifest's names are not where they were" }
+              [IO.File]::WriteAllText($manifest, $named, (New-Object Text.UTF8Encoding $false))
+              & tools\xbox\package-appx.ps1 @common
+              Copy-Item build-uwp\package\jadyx.appx "out\Jadyx-Turbo_$($env:FORK_VERSION)_x64.appx"
+          } finally {
+              Remove-Item $pfx -Force
+              Remove-Item $cert.PSPath -Force
+          }
+          Copy-Item build-uwp\package\jadyx.cer out\Jadyx-fork.cer
+          Copy-Item build-uwp\package\Microsoft.VCLibs.x64.14.00.appx out\
+          Get-ChildItem out -File | Sort-Object Name | ForEach-Object {
+              "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
+          } | Set-Content -Encoding ascii out\SHA256SUMS.txt
+          Get-ChildItem out | Format-Table Name, Length
+
+      - name: Check the packages
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          foreach ($file in Get-ChildItem out -Filter 'Jadyx-*.appx') {
+              $zip = [IO.Compression.ZipFile]::OpenRead($file.FullName)
+              $names = $zip.Entries.FullName
+              foreach ($need in 'jadyx.exe', 'AppxManifest.xml', 'spirv_to_dxil.dll', 'dxil.dll', 'boot.cfg', 'resources.pri', 'AppxSignature.p7x') {
+                  if ($need -notin $names) { throw "$($file.Name) lacks $need" }
+              }
+              $reader = [IO.StreamReader]::new($zip.GetEntry('AppxManifest.xml').Open())
+              [xml]$manifest = $reader.ReadToEnd(); $reader.Dispose(); $zip.Dispose()
+              "::notice title=package::$($file.Name) $([math]::Round($file.Length / 1MB, 1)) MB, $($manifest.Package.Identity.Name) $($manifest.Package.Identity.Version) ($($manifest.Package.Properties.DisplayName))"
+          }
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: jadyx-turbo
+          path: out/*
+          if-no-files-found: error
+          retention-days: 30
