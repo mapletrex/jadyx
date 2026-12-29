@@ -88,6 +88,8 @@ add_executable(jadyx WIN32
     storage/portal_fault_log.h
     storage/nsp_upload.cpp
     storage/nsp_upload.h
+    storage/solid_nsz.cpp
+    storage/solid_nsz.h
     storage/nsp_import.cpp
     storage/nsp_import.h
     storage/system_import.cpp

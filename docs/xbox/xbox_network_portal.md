@@ -557,3 +557,38 @@ el menú del juego (`jadyx_AAAA-MM-DD_HH-MM-SS[_N].png`), así un nombre no sale
   ([WebKit 324968](https://bugs.webkit.org/show_bug.cgi?id=324968)) y serían 10 veces más lentos que el resto.
 - Pruebas: `portal-nsz.cjs` (Node con zstd) y `network-portal-page.cjs` (caso `stall`). Comprobado además en
   WebKitGTK sin JIT contra un servidor de prueba, byte a byte. Falta medirlo en un iPhone con la Series.
+
+## Subidas en paralelo y NSZ sólidos en la consola (29 diciembre 2026)
+
+Antes iba un bloque cada vez: la red esperaba a que se leyera el siguiente, se escribiera el anterior,
+`FlushFileBuffers` y el checkpoint. Con la red más rápida la subida no pasaba de ~22 MiB/s en la prueba de abajo.
+
+- **Página:** juegos, updates y DLC van en bloques de 8 MiB por 4 conexiones (`sendParallel`; `?lanes=1` a
+  `5` y `?chunk=` para comparar), hasta 64 MiB por delante del primero sin contestar. Un bloque que falla lo
+  repite su propia conexión; si no basta, se vuelve a empezar desde lo que la consola ha escrito. Claves y
+  firmware siguen de uno en uno.
+- **Servidor** (`NspUpload`): cada bloque se recibe entero en memoria, así que la red no espera al disco, y se
+  escriben en orden: el `.part` es siempre un principio del archivo. Acepta hasta 128 MiB por delante de lo
+  escrito (`Window`); con más de 48 MiB esperando al disco, las conexiones esperan. `offset` es lo escrito;
+  flush y checkpoint, cada 64 MiB, al quedar un solo bloque, en pausa y al suspender. Tras una caída de la
+  app se repiten como mucho esos 64 MiB.
+- **Recepción:** `PortalStream::ExpectBody` lee hasta 256 KiB por `recv` (httplib pide 16 KiB, con una espera y
+  un `recv` cada uno).
+- **Peticiones muertas:** una sin actividad 5 s mientras otra o el estado sí responden se aborta (el doble
+  tras cada vez, máximo 20 s). El estado y HEAD tienen 6 s.
+- **NSZ sólido:** si cabe el original más el resultado, se envía tal cual y la consola lo pasa a bloques
+  antes de validarlo (`solid_nsz.cpp`, fase `unpacked`/`unpack_total` del estado). Si no cabe, lo hace la
+  página como antes. `source_length` guarda el tamaño enviado: con un fallo de validación no se reenvía.
+
+Mediciones en PC, no en Series: servidor real bajo Wine, página real en WebKitGTK sin JIT, enlace simulado
+compartido, 200 MiB, total con validación. No certifican la Series ni una red concreta.
+
+| Enlace | Antes | Ahora |
+| --- | --- | --- |
+| 15 MiB/s, 6 ms | 11,7 MiB/s | 14,0 MiB/s |
+| 60 MiB/s, 6 ms | 20,3 MiB/s | 45,3 MiB/s |
+| 400 MiB/s, 2 ms | 22,3 MiB/s | 68–77 MiB/s |
+| NSZ sólido de 149 MiB, 60 MiB/s | 11,5 s | 4,9 s |
+
+Pruebas: `nsp-upload-tests.h` (`ParallelUploadTests`, `SolidNszTests`) y `network-portal-page.cjs` (casos
+`lanes` y `forget`). El resultado de un NSZ sólido se comprobó además con el descompresor oficial de nsz.
