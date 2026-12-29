@@ -543,3 +543,17 @@ Muestra los PNG de `LocalState\jadyx\captures` y permite verlos, descargarlos y 
 - DELETE /api/v1/gallery/file?name=...: 204; 400 name, 404 missing, 500 disk.
 Todas exigen la sesión y responden 503 sin galería. Solo se aceptan los nombres que escribe
 el menú del juego (`jadyx_AAAA-MM-DD_HH-MM-SS[_N].png`), así un nombre no sale de la carpeta.
+
+## NSZ sólidos y subidas desde Safari (28 diciembre 2026)
+
+- **Bloqueo en Safari:** WebKit (iOS y macOS) no termina una petición cuyo cuerpo es un trozo (`File.slice`)
+  de un archivo en disco: la consola confirma el bloque y la página espera para siempre en 16 MiB. Cada
+  bloque se copia a memoria (`Blob` de un `ArrayBuffer`) antes de enviarlo. Un bloque sin actividad en
+  20 s se aborta y se reanuda desde el offset de la consola; `busy` se reintenta.
+- **NSZ sólido:** la página lo convierte en NSZ por bloques mientras lo envía (`solidNsz` en
+  `network_portal_page.h`), con los bloques sin comprimir. El cuerpo de un NCZ va descifrado en los dos
+  formatos, así que no intervienen claves. Se envía ~20-25 % más que el NSZ original. Sin SHA-256 ni AES en
+  JavaScript a propósito: iOS 27 ejecuta las páginas `http://` sin JIT
+  ([WebKit 324968](https://bugs.webkit.org/show_bug.cgi?id=324968)) y serían 10 veces más lentos que el resto.
+- Pruebas: `portal-nsz.cjs` (Node con zstd) y `network-portal-page.cjs` (caso `stall`). Comprobado además en
+  WebKitGTK sin JIT contra un servidor de prueba, byte a byte. Falta medirlo en un iPhone con la Series.

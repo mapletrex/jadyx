@@ -310,6 +310,7 @@ const words=pt?{
  receiving:'Recebendo',paused:'Pausado. Selecione o mesmo arquivo para continuar.',ready:'Aguardando validação',validating:'Validando arquivo',publishing:'Adicionando à biblioteca',complete:'Instalado na biblioteca',
  busy:'Aguarde o fim da operação no Jadyx.',exists:'Esse nome já existe. Altere o nome de destino e tente de novo.',space:'Não há espaço suficiente.',
  file:'Nome ou arquivo inválido. Selecione um NSP, NSZ, XCI, XCZ, NCA ou NRO.',base:'Somente jogos base são aceitos; não atualizações, DLC nem pacotes mistos.',
+ damaged:'O arquivo NSZ está danificado e não foi enviado por completo.',unpacking:'Descompactando até onde parou',
  nsp:'A estrutura do arquivo é inválida.',solid:'NSZ/XCZ com compressão sólida não é compatível. Use um com compressão em blocos.',incomplete:'O arquivo está incompleto.',keys:'Não foi possível ler os metadados. Verifique as chaves do seu console e o arquivo.',
  disk:'Não foi possível gravar ou publicar o arquivo.',interrupted:'Transferência interrompida. Você pode retomar a partir do progresso confirmado.',
  partial:'Há uma transferência pendente. Retome ou apague.',recovery:'Não foi possível recuperar o arquivo parcial. Apague-o antes de iniciar outro.',unavailable:'A importação não está disponível no momento.',destination:'O armazenamento dev (D:) não está disponível. Escolha o armazenamento interno.',
@@ -325,6 +326,7 @@ const words=pt?{
  receiving:'Recibiendo',paused:'En pausa. Selecciona el mismo archivo para continuar.',ready:'Esperando a validar',validating:'Validando archivo',publishing:'Añadiendo a la biblioteca',complete:'Instalado en la biblioteca',
  busy:'Espera a que termine la operación en Jadyx.',exists:'Ese nombre ya existe. Cambia el nombre de destino y vuelve a intentarlo.',space:'No hay espacio suficiente.',
  file:'Nombre o archivo no válido. Selecciona un NSP, NSZ, XCI, XCZ, NCA o NRO.',base:'Solo se admiten juegos base; no actualizaciones, DLC ni paquetes mezclados.',
+ damaged:'El archivo NSZ está dañado y no se ha enviado completo.',unpacking:'Descomprimiendo hasta donde se quedó',
  nsp:'La estructura del archivo no es válida.',solid:'Los NSZ/XCZ con compresión sólida no son compatibles. Usa uno comprimido por bloques.',incomplete:'El archivo está incompleto.',keys:'No se pueden leer sus metadatos. Revisa las claves de tu consola y el archivo.',
  disk:'No se pudo escribir o publicar el archivo.',interrupted:'Transferencia interrumpida. Puedes reanudar desde el progreso confirmado.',
  partial:'Hay una transferencia pendiente. Reanúdala o elimínala.',recovery:'No se pudo recuperar el parcial. Elimínalo antes de iniciar otro.',unavailable:'La importación no está disponible en este momento.',destination:'El almacenamiento dev (D:) no está disponible. Elige el almacenamiento interno.',
@@ -335,6 +337,7 @@ const words=pt?{
  ready:'Waiting for validation',validating:'Validating file',publishing:'Adding to library',complete:'Installed in your library',busy:'Wait for the operation in Jadyx to finish.',
  exists:'This destination already exists. Change its name and try again.',space:'Not enough free space.',file:'Invalid filename or file. Choose an NSP, NSZ, XCI, XCZ, NCA or NRO file.',
  base:'Base games only; updates, DLC and mixed packages are not supported.',nsp:'Invalid file structure.',solid:'Solid-compressed NSZ/XCZ is not supported. Use a block-compressed one.',incomplete:'The file is incomplete.',
+ damaged:'This NSZ is damaged and was not sent completely.',unpacking:'Unpacking up to where it stopped',
  keys:'Cannot read its metadata. Check your console keys and the file.',disk:'Could not write or publish this file.',
  interrupted:'Transfer interrupted. You can resume from confirmed progress.',partial:'An upload is pending. Resume or discard it.',
  recovery:'Cannot recover the partial file. Discard it before starting another.',unavailable:'Import is currently unavailable.',destination:'Dev storage (D:) is not available. Choose internal storage.',
@@ -492,6 +495,7 @@ function sha256(input){
  return Array.from(h,n=>n.toString(16).padStart(8,'0')).join('');
 }
 async function fingerprint(file){
+ if(file.source)return sha256(new TextEncoder().encode('blocks:'+await fingerprint(file.source)));
  const identity=new TextEncoder().encode(JSON.stringify([file.name,file.size,file.lastModified]));
  const first=new Uint8Array(await file.slice(0,65536).arrayBuffer());
  const last=new Uint8Array(await file.slice(Math.max(0,file.size-65536)).arrayBuffer());
@@ -513,11 +517,236 @@ async function patch(url,offset,slice){const blob=new Blob([await slice.arrayBuf
  xhr.onload=()=>{end();if(xhr.status===204)resolve(Number(xhr.getResponseHeader('Upload-Offset')));else{let error='interrupted';try{error=JSON.parse(xhr.responseText).error||error;}catch{}reject(Error(xhr.status===401?'lost':error));}};
  xhr.onerror=()=>{end();reject(Error('interrupted'));};xhr.onabort=()=>{end();reject(Error(stalled?'interrupted':'paused'));};xhr.send(blob);
 });}
+// Solid NSZ -> block NSZ. The console reads only the block kind: a solid one is a single zstd stream
+// per NCA, with no random access. This unpacks it as it is sent and stores the blocks as they are; an
+// NCZ's body is not encrypted in either kind, so no keys are involved. Plain JavaScript, because the
+// policy above allows no WebAssembly or workers and the page is not a secure context; written for an
+// interpreter (few steps per byte, native copies), because iOS 27 runs http:// pages without the JIT
+// (webkit.org/b/324968). Format: github.com/nicoboss/nsz; tested by tools/xbox/tests/portal-nsz.cjs.
+const solidNsz=(()=>{
+const LLB=[],LLX=[],MLB=[],MLX=[];
+{const a=[1,1,1,1,2,2,3,3,4,6,7,8,9,10,11,12,13,14,15,16];let b=16;for(let i=0;i<16;i++){LLB[i]=i;LLX[i]=0;}for(let i=0;i<20;i++){LLB[16+i]=b;LLX[16+i]=a[i];b+=1<<a[i];if(i===8)b=64;}
+ const m=[1,1,1,1,2,2,3,3,4,4,5,7,8,9,10,11,12,13,14,15,16];b=35;for(let i=0;i<32;i++){MLB[i]=i+3;MLX[i]=0;}for(let i=0;i<21;i++){MLB[32+i]=b;MLX[32+i]=m[i];b+=1<<m[i];}}
+const hb=x=>31-Math.clz32(x),bad=m=>{throw Error(m==='read'?'interrupted':'damaged');}; // Words of the page: a failed read is tried again.
+// kind 0/1/2: literal lengths, offsets, match lengths; val/ext hold what each state means, so the loop does one look-up less
+function table(t,kind){const n=t.sym.length,v=new Int32Array(n),x=new Uint8Array(n);for(let i=0;i<n;i++){const s=t.sym[i];if(kind===1){if(s>28)bad('window');v[i]=1<<s;x[i]=s;}else{if(s>(kind?52:35))bad();v[i]=(kind?MLB:LLB)[s];x[i]=(kind?MLX:LLX)[s];}}t.val=v;t.ext=x;return t;}
+function fse(freq,al,kind){
+ const size=1<<al,sym=new Uint8Array(size),nb=new Uint8Array(size),base=new Uint16Array(size),next=[];let high=size-1;
+ for(let s=0;s<freq.length;s++)if(freq[s]===-1){sym[high--]=s;next[s]=1;}else next[s]=freq[s];
+ const step=(size>>1)+(size>>3)+3,mask=size-1;let pos=0;
+ for(let s=0;s<freq.length;s++)for(let i=0;i<freq[s];i++){sym[pos]=s;do pos=pos+step&mask;while(pos>high);}
+ for(let i=0;i<size;i++){const n=next[sym[i]]++;nb[i]=al-hb(n);base[i]=(n<<nb[i])-size;}
+ const t={al,sym,nb,base};return kind===undefined?t:table(t,kind);
+}
+const rle=(s,k)=>table({al:0,sym:Uint8Array.of(s),nb:Uint8Array.of(0),base:Uint16Array.of(0)},k);
+const LLD=fse([4,3,2,2,2,2,2,2,2,2,2,2,2,1,1,1,2,2,2,2,2,2,2,2,2,3,2,1,1,1,1,1,-1,-1,-1,-1],6,0);
+const MLD=fse([1,4,3,2,2,2,2,2,2,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,-1,-1,-1,-1,-1,-1,-1],6,2);
+const OFD=fse([1,1,1,1,1,1,2,2,2,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,-1,-1,-1,-1,-1],5,1);
+function fseHeader(b,p,maxAl,kind){
+ let bit=p*8;const rd=n=>{const q=bit>>3,v=(b[q]|b[q+1]<<8|b[q+2]<<16|b[q+3]<<24)>>>(bit&7)&(1<<n)-1;bit+=n;return v;};
+ const al=rd(4)+5;if(al>maxAl)bad();let left=1<<al;const f=[];
+ while(left>0){const n=hb(left+1)+1;let v=rd(n);const low=(1<<n-1)-1,t=(1<<n)-1-(left+1);
+  if((v&low)<t){bit--;v&=low;}else if(v>low)v-=t;
+  v--;left-=v<0?-v:v;f.push(v);
+  if(!v)for(let r=3;r===3;){r=rd(2);for(let i=0;i<r;i++)f.push(0);}
+  if(f.length>256)bad();}
+ if(left)bad();
+ return [fse(f,al,kind),(bit+7>>3)-p];
+}
+const SCR=131072+64; // room for a block's literals, behind the window
+class Zstd{
+ constructor(input){this.in=input;this.hs=new Uint8Array(2048);this.hl=new Uint8Array(2048);this.ht=new Uint32Array(4096);this.win=null;this.end=0;}
+ // One step: a frame header or a block. Decoded bytes are win[this.from..this.end); false at the end of the input.
+ async step(){
+  const I=this.in;
+  if(!this.open){
+   if(I.left()<18)await I.need(18);if(I.left()<4){if(I.left())bad();return false;}
+   let p=I.p;const b=I.b,magic=(b[p]|b[p+1]<<8|b[p+2]<<16|b[p+3]<<24)>>>0;
+   if(magic>>>4===0x184D2A5){const n=(b[p+4]|b[p+5]<<8|b[p+6]<<16|b[p+7]<<24)>>>0;await I.skip(8+n);this.from=this.end;return true;}
+   if(magic!==0xFD2FB528)bad('zstd');
+   const d=b[p+4];p+=5;const single=d>>5&1,ds=[0,1,2,4][d&3],cs=d>>6?[0,2,4,8][d>>6]:single;let w=0;
+   if(!single){const x=b[p++];w=2**(10+(x>>3));w+=w/8*(x&7);}
+   for(let i=0;i<ds;i++)if(b[p+i])bad('dictionary');p+=ds;
+   if(single)for(let i=cs-1;i>=0;i--)w=w*256+b[p+i];if(single&&cs===2)w+=256;p+=cs;I.p=p;this.check=d>>2&1;
+   if(w>2**28)bad('window');w=Math.max(w,1024);
+   const cap=w+Math.min(Math.max(w,1<<20),1<<26)+262144;
+   if(!this.win||this.cap<cap){this.win=null;this.win=new Uint8Array(cap+SCR);this.cap=cap;}
+   this.w=w;this.end=this.from=0;this.r0=1;this.r1=4;this.r2=8;this.T=[null,null,null];this.huf=0;this.open=true;return true;
+  }
+  if(I.left()<131091)await I.need(131091);const b=I.b,h=b[I.p]|b[I.p+1]<<8|b[I.p+2]<<16,type=h>>1&3,n=h>>3;if(I.left()<3)bad('cut');I.p+=3;
+  if(this.end+131136>this.cap){const keep=Math.min(this.w,this.end);this.win.copyWithin(0,this.end-keep,this.end);this.end=keep;}
+  this.from=this.end;
+  if(type===3||n>131072)bad();if(I.left()<(type===1?1:n))bad('cut');
+  if(type===0){this.win.set(b.subarray(I.p,I.p+n),this.end);this.end+=n;I.p+=n;}
+  else if(type===1){this.win.fill(b[I.p++],this.end,this.end+n);this.end+=n;}
+  else{this.block(b,I.p,I.p+n);I.p+=n;}
+  if(h&1){this.open=false;if(this.check){await I.need(4);I.p+=4;}}
+  return true;
+ }
+ huffTree(b,p,nl){
+  const h=b[p++],w=[],S=this.hs,H=this.hl,D=this.ht;let used;
+  if(h>=128){const n=h-127;for(let i=0;i<n;i++)w.push(i&1?b[p+(i>>1)]&15:b[p+(i>>1)]>>4);used=1+(n+1>>1);}
+  else{const [t,u]=fseHeader(b,p,6),s=p+u,e=p+h;if(e<=s||!b[e-1])bad();let bp=(e-1-s)*8+hb(b[e-1]);
+   const rd=n=>{bp-=n;if(bp>=0){const q=s+(bp>>3);return (b[q]|b[q+1]<<8|b[q+2]<<16)>>>(bp&7)&(1<<n)-1;}
+    const have=bp+n;return have>0?((b[s]|b[s+1]<<8)&(1<<have)-1)<<n-have:0;};
+   let x=rd(t.al),y=rd(t.al);
+   for(;;){w.push(t.sym[x]);x=t.base[x]+rd(t.nb[x]);if(bp<0){w.push(t.sym[y]);break;}
+    w.push(t.sym[y]);y=t.base[y]+rd(t.nb[y]);if(bp<0){w.push(t.sym[x]);break;}if(w.length>255)bad();}
+   used=1+h;}
+  let sum=0;for(const v of w)if(v)sum+=1<<v-1;if(!sum)bad();
+  const m=hb(sum)+1,rest=(1<<m)-sum;if(m>11||rest&rest-1)bad();w.push(hb(rest)+1);
+  let at=0;for(let k=1;k<=m;k++)for(let s=0;s<w.length;s++)if(w[s]===k){const e=at+(1<<k-1);S.fill(s,at,e);H.fill(m+1-k,at,e);at=e;}
+  // D: symbol, second symbol << 8, bits << 16, symbols << 24; a wider look-up finds two symbols more often, but takes longer to fill
+  const B=nl>24000?12:11,up=B-m,k=(1<<m)-1,g=1<<up,M=(1<<B)-1,two=33554432;let j=0;
+  for(let i=0;i<=k;i++){const a=S[i],l=H[i],one=a|l<<16|16777216,room=B-l;
+   if(room<=0){D[j++]=one;continue;}
+   if(up===0){const c=i<<l&k,t=H[c];D[j++]=t<=room?a|S[c]<<8|l+t<<16|two:one;continue;}
+   for(const z=j+g;j<z;j++){const c=(j<<l&M)>>up,t=H[c];D[j]=t<=room?a|S[c]<<8|l+t<<16|two:one;}}
+  this.huf=m;this.hb=B;return used;
+ }
+ // b bytes [s,e) into win [o,oe); A is the same buffer in 32-bit words
+ huffStream(b,A,s,e,o,oe){
+  const L=this.win,D=this.ht,m=this.huf,K=32-this.hb;if(e<=s||!b[e-1])bad();
+  let P=(e-1)*8+hb(b[e-1]),x,i;const stop=oe-3,low=s*8+32;
+  while(o<stop&&P>=low){i=P-1>>5;x=-P&31;const w=A[i]<<x|A[i-1]>>>1>>>31-x;
+   x=D[w>>>K];L[o]=x;L[o+1]=x>>8;o+=x>>>24;P-=x=x>>16&255;
+   x=D[w<<x>>>K];L[o]=x;L[o+1]=x>>8;o+=x>>>24;P-=x>>16&255;}
+  let bp=P-s*8;const S=this.hs,H=this.hl,k=(1<<m)-1;
+  while(o<oe){let c;const q=bp-m;if(q>=0){const a=s+(q>>3);c=(b[a]|b[a+1]<<8|b[a+2]<<16)>>>(q&7)&k;}else c=((b[s]|b[s+1]<<8)&(1<<bp)-1)<<-q&k;
+   L[o++]=S[c];bp-=H[c];if(bp<0)bad();}
+  if(bp)bad();
+ }
+ block(b,p,e){
+  const W=this.win,LS=this.cap,A=this.in.w;let t=b[p]&3,sf=b[p]>>2&3,nl,cz;
+  if(t<2){if(!(sf&1)){nl=b[p]>>3;p+=1;}else if(sf===1){nl=b[p]>>4|b[p+1]<<4;p+=2;}else{nl=b[p]>>4|b[p+1]<<4|b[p+2]<<12;p+=3;}
+   if(nl>131072)bad();if(t)W.fill(b[p++],LS,LS+nl);else{if(p+nl>e)bad();W.set(b.subarray(p,p+nl),LS);p+=nl;}}
+  else{const lo=(b[p]|b[p+1]<<8|b[p+2]<<16|b[p+3]<<24)>>>4;
+   if(sf<2){nl=lo&1023;cz=lo>>>10&1023;p+=3;}else if(sf===2){nl=lo&16383;cz=lo>>>14;p+=4;}else{nl=lo&262143;cz=lo>>>18|b[p+4]<<10;p+=5;}
+   if(nl>131072||p+cz>e)bad();const ce=p+cz;if(t===2)p+=this.huffTree(b,p,nl);else if(!this.huf)bad();
+   if(sf){const a=b[p]|b[p+1]<<8,c=b[p+2]|b[p+3]<<8,d=b[p+4]|b[p+5]<<8,q=nl+3>>2;p+=6;
+    this.huffStream(b,A,p,p+a,LS,LS+q);p+=a;this.huffStream(b,A,p,p+c,LS+q,LS+2*q);p+=c;this.huffStream(b,A,p,p+d,LS+2*q,LS+3*q);p+=d;this.huffStream(b,A,p,ce,LS+3*q,LS+nl);}
+   else this.huffStream(b,A,p,ce,LS,LS+nl);p=ce;}
+  let n=b[p++];if(n>=128)n=n<255?(n-128<<8)+b[p++]:b[p++]+(b[p++]<<8)+0x7F00;
+  let o=this.end,lp=LS;const le=LS+nl,oe=o+131072;
+  if(n){
+   const modes=b[p++],T=this.T,D=[LLD,OFD,MLD],AL=[9,8,9];
+   for(let i=0;i<3;i++){const k=modes>>6-2*i&3;if(k===0)T[i]=D[i];else if(k===1)T[i]=rle(b[p++],i);else if(k===2){const [x,u]=fseHeader(b,p,AL[i],i);T[i]=x;p+=u;}else if(!T[i])bad();}
+   if(e<=p||!b[e-1])bad();
+   const s=p,[L,O,M]=T,s8=s*8,ln=L.nb,lb=L.base,lv=L.val,lx=L.ext,on=O.nb,ob=O.base,ov=O.val,ox=O.ext,mn=M.nb,mb=M.base,mv=M.val,mx=M.ext;
+   let bp=(e-1)*8+hb(b[e-1]),q,k,x,y,z,r0=this.r0,r1=this.r1,r2=this.r2,of,ml,ll,f,g,v;
+   const rd=c=>{bp-=c;q=bp>>3;return (b[q]|b[q+1]<<8|b[q+2]<<16)>>>(bp&7)&(1<<c)-1;};
+   x=rd(L.al);y=rd(O.al);z=rd(M.al);if(bp<s8)bad();
+   for(;;){
+    k=ox[y];of=ov[y];
+    if(k>24)of+=rd(k-16)*65536+rd(16);else{bp-=k;q=bp>>5;of+=(A[q]>>>bp|A[q+1]<<1<<(~bp&31))&(1<<k)-1;}
+    ml=mv[z];if(k=mx[z]){bp-=k;q=bp>>5;ml+=(A[q]>>>bp|A[q+1]<<1<<(~bp&31))&(1<<k)-1;}
+    ll=lv[x];if(k=lx[x]){bp-=k;q=bp>>5;ll+=(A[q]>>>bp|A[q+1]<<1<<(~bp&31))&(1<<k)-1;}
+    if(of>3){of-=3;r2=r1;r1=r0;r0=of;}
+    else{k=ll?of-1:of;if(k===0)of=r0;else{of=k===1?r1:k===2?r2:r0-1;if(k!==1)r2=r1;r1=r0;r0=of;}}
+    if(bp<s8||lp+ll>le||o+ll+ml>oe)bad();
+    if(ll){if(ll>14){W.copyWithin(o,lp,lp+ll);o+=ll;lp+=ll;}else{g=o+ll;do W[o++]=W[lp++];while(o<g);}}
+    f=o-of;if(f<0||of<=0)bad();
+    if(ml<14){g=o+ml;do W[o++]=W[f++];while(o<g);}
+    else if(of>=ml){W.copyWithin(o,f,f+ml);o+=ml;}
+    else if(of===1){W.fill(W[f],o,o+ml);o+=ml;}
+    else{g=o+ml;W.copyWithin(o,f,o);for(k=of;o+k<g;k+=k)W.copyWithin(o+k,o,o+Math.min(k,g-o-k));o=g;}
+    if(!--n)break;
+    k=ln[x];f=mn[z];g=on[y];bp-=k+f+g;q=bp>>5;v=A[q]>>>bp|A[q+1]<<1<<(~bp&31);
+    x=lb[x]+(v>>>f+g&(1<<k)-1);z=mb[z]+(v>>>g&(1<<f)-1);y=ob[y]+(v&(1<<g)-1);
+   }
+   if(bp!==s8)bad();this.r0=r0;this.r1=r1;this.r2=r2;
+  }else if(p!==e)bad();
+  if(o+le-lp>oe)bad();
+  if(le>lp)W.copyWithin(o,lp,le);this.end=o+le-lp;
+ }
+}
+// Reads a part of a file forwards, a few MB at a time.
+class Input{
+ constructor(file,at,end){this.f=file;this.at=at;this.stop=end;this.b=new Uint8Array(64);this.w=new Uint32Array(this.b.buffer);this.p=0;this.e=0;}
+ left(){return this.e-this.p;}
+ async need(n){if(this.e-this.p>=n||this.at>=this.stop)return;const take=Math.min(this.stop-this.at,8388608),got=new Uint8Array(await this.f.slice(this.at,this.at+take).arrayBuffer());
+  if(got.length!==take)bad('read');const keep=this.e-this.p,b=new Uint8Array(keep+take+67&-4);b.set(this.b.subarray(this.p,this.e));b.set(got,keep);this.b=b;this.w=new Uint32Array(b.buffer);this.p=0;this.e=keep+take;this.at+=take;return this.need(n);}
+ async skip(n){const k=Math.min(n,this.left());this.p+=k;this.at+=n-k;}
+}
+const rd8=async(f,a,n)=>{const r=new Uint8Array(await f.slice(a,a+n).arrayBuffer());if(r.length!==n)bad('read');return new DataView(r.buffer);};
+const u64=(v,p)=>v.getUint32(p,true)+v.getUint32(p+4,true)*4294967296,put64=(v,p,x)=>{v.setUint32(p,x%4294967296,true);v.setUint32(p+4,Math.floor(x/4294967296),true);};
+const EXP=17,BS=1<<EXP; // block size written to the new file
+async function openNsz(file){
+ const h=await rd8(file,0,16);if(h.getUint32(0)!==0x50465330)bad('not an NSZ');
+ const n=h.getUint32(4,true),st=h.getUint32(8,true),hs=16+24*n+st;if(n>4096||st>1048576)bad();
+ const o=await rd8(file,0,hs),out=new Uint8Array(o.buffer),items=[];let solid=false,pos=0;
+ for(let i=0;i<n;i++){const q=16+24*i,at=hs+u64(o,q),size=u64(o,q+8);let s=16+24*n+o.getUint32(q+16,true),name='';while(s<hs&&out[s])name+=String.fromCharCode(out[s++]);
+  if(at+size>file.size)bad('cut');const it={at,size,out:size};
+  if(/\.ncz$/i.test(name)){
+   const x=await rd8(file,at+0x4000,16);if(x.getUint32(0)!==0x4E435A53||x.getUint32(4)!==0x4543544E)bad('ncz');
+   const c=u64(x,8);if(!c||c>65536)bad();const t=await rd8(file,at+0x4010,c*64);let end=Math.max(0x4000,u64(t,0));
+   for(let j=0;j<c;j++){const off=u64(t,j*64);if(j&&off!==end)bad('sections');end=off+u64(t,j*64+8);}
+   it.data=0x4010+c*64;const m=await rd8(file,at+it.data,8);
+   if(m.getUint32(0)!==0x4E435A42){solid=true;it.body=end-0x4000;if(it.body<=0)bad();it.n=Math.ceil(it.body/BS);it.out=it.data+24+4*it.n+it.body;}}
+  items.push(it);put64(o,q,pos);put64(o,q+8,it.out);pos+=it.out;}
+ return {head:out,items,size:hs+pos,solid};
+}
+async function* nszBytes(file,z){
+ yield z.head;
+ for(const it of z.items){
+  const end=it.body?it.data:it.size;for(let p=0;p<end;){const n=Math.min(4194304,end-p);yield new Uint8Array((await rd8(file,it.at+p,n)).buffer);p+=n;}
+  if(!it.body)continue;
+  // NCZBLOCK, version 2, type 1, unused, exponent, number of blocks, unpacked size, then each block's size: all stored as they are
+  const h=new DataView(new ArrayBuffer(24+4*it.n)),z8=[78,67,90,66,76,79,67,75,2,1,0,EXP];z8.forEach((x,i)=>h.setUint8(i,x));h.setUint32(12,it.n,true);put64(h,16,it.body);
+  for(let i=0;i<it.n;i++)h.setUint32(24+4*i,Math.min(BS,it.body-i*BS),true);
+  yield new Uint8Array(h.buffer);
+  const d=new Zstd(new Input(file,it.at+it.data,it.at+it.size));let left=it.body;
+  while(await d.step()){const n=d.end-d.from;if(n>left)bad('too long');left-=n;if(n)yield d.win.subarray(d.from,d.end);}
+  if(left)bad('cut');
+ }
+}
+// A File-like block NSZ over a solid one. Pieces are made in order, the next one while the last is being sent. The last
+// three are kept, so a piece (or the rest of one that was cut off) can be sent again; anything older starts over.
+function nszPieces(file,z,note,P,ready){
+ let gen=null,pos=0,rest=null,kept=[],busy=0,pre=null,q=Promise.resolve();
+ const ch=new MessageChannel(),wake=[];ch.port1.onmessage=()=>{const f=wake.shift();if(f)f();};
+ const breathe=n=>{busy+=n;if(busy<1048576)return;busy=0;return new Promise(r=>{wake.push(r);ch.port2.postMessage(0);});}; // the page stays alive
+ const make=async(a,b)=>{
+  const d=new Uint8Array(b-a);let x=a;
+  if(gen)for(let k;x<Math.min(b,pos)&&(k=kept.find(k=>k.a<=x&&x<k.b));){const e=Math.min(b,k.b);d.set(k.d.subarray(x-k.a,e-k.a),x-a);x=e;}
+  if(x<b){
+   if(!gen||x<pos){gen=nszBytes(file,z);pos=0;rest=null;x=a;}
+   if(x>pos)kept=[];
+   while(pos<b){if(!rest||!rest.length){const r=await gen.next();if(r.done)bad('cut');rest=r.value;}
+    const skip=Math.min(rest.length,Math.max(0,x-pos)),n=skip||Math.min(rest.length,b-pos);
+    if(skip){if(note)note(pos,x);}else d.set(n<rest.length?rest.subarray(0,n):rest,pos-a);
+    pos+=n;rest=n<rest.length?rest.subarray(n):null;const w=breathe(n);if(w)await w;}
+   if(b===z.size){const r=rest?{}:await gen.next();if(!r.done)bad('too long');}
+  }
+  kept.push({a,b,d});if(kept.length>3)kept.shift();return d;};
+ const get=a=>{const b=Math.min(z.size,a+P),r=q.then(()=>make(a,b)).catch(e=>{gen=null;kept=[];throw e;});q=r.catch(()=>{});return r;};
+ return {name:file.name,size:z.size,lastModified:file.lastModified,source:file,
+  slice:a=>({size:Math.min(P,z.size-a),arrayBuffer:async()=>{const p=pre;pre=null;const d=await(p&&p.a===a?p.r:get(a));if(ready)ready();
+   const b=a+d.length;if(b<z.size)setTimeout(()=>{if(!pre){pre={a:b,r:get(b)};pre.r.catch(()=>{});}},30);
+   return d;}})};
+}
+return {open:openNsz,pieces:nszPieces};
+})();
+// The file to send for `file`: itself, or a File-like that makes the block NSZ of a solid one. The
+// same object for the same file, so that going on after a pause does not start over.
+let unpacking=null;
+async function sendable(file){
+ if(!/\.nsz$/i.test(file.name))return file;
+ if(unpacking?.source===file)return unpacking;
+ unpacking=null;let layout;
+ try{layout=await solidNsz.open(file);}catch{return file;} // The console says what is wrong with it.
+ if(!layout.solid)return file;
+ let told=0;
+ return unpacking=solidNsz.pieces(file,layout,(at,to)=>{ // Resumed in the middle: it has to be unpacked up to there.
+  if(performance.now()-told>500){told=performance.now();$('message').textContent=words.unpacking+': '+Math.floor(100*at/to)+' %';}},32*1048576,
+  ()=>{if(told){told=0;$('message').textContent='';}});
+}
 // Games and updates/DLC share this resumable client. A target names the status record, its
 // route, the extra metadata (an update/DLC names its kind and game) and where speed is shown.
 const gameTarget={key:'transfer',base:'/api/v1/uploads',tag:'',get metadata(){return {destination:where};},rate:'rate',eta:'eta'};
 for(const id of ['internal','developer'])$('where-'+id).addEventListener('click',()=>{if(!running){where=id;render();}});
 async function sendFile(file,name,target=gameTarget){
+ file=await sendable(file);
  const signature=await fingerprint(file);if(stopped)throw Error('paused');
  await refresh();let s=state[target.key];
  if(s.id&&s.phase!=='complete'){
@@ -547,7 +776,7 @@ async function sendFile(file,name,target=gameTarget){
  }
  }
  if(stopped)throw Error('paused');await api(url+'/finish',{method:'POST'});
- for(;;){await delay(500);await refresh();s=state[target.key];if(s.phase==='complete')return;if(s.error)throw Error(s.error);if(stopped||s.phase==='paused')throw Error('paused');}
+ for(;;){await delay(500);await refresh();s=state[target.key];if(s.phase==='complete'){unpacking=null;return;}if(s.error)throw Error(s.error);if(stopped||s.phase==='paused')throw Error('paused');}
 }
 $('files').addEventListener('change',()=>{if($('files').files.length)$('name').value=$('files').files[0].name;picked('files-picked','files');render();});
 // The file inputs cover their drop zones, so a drop lands on the input itself; this only lights the zone.
