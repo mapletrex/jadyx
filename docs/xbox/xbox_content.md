@@ -73,8 +73,10 @@ Fuentes de formato/APIs:
 
 NSP usa PFS directamente para inspección; XCI usa su partición segura. Paquetes
 con varios títulos producen unidades separadas. NCA suelto se reconoce pero no
-se instala sin Meta/conjunto completo. NSZ/XCZ, DeltaTitle y DataPatch no se
-activan. Fragmentos delta opcionales se omiten: se exige Program/Data completo;
+se instala sin Meta/conjunto completo. NSZ/XCZ por bloques se importan: el juego lee
+el NCZ descifrado (`DecompressNCZ`), pero el SHA-256 del CNMT y la copia son del NCA
+original (`ContentFile::original`, `DecompressNCZForInstall`; prueba `ncz-original`).
+DeltaTitle y DataPatch no se activan. Fragmentos delta opcionales se omiten: se exige Program/Data completo;
 no hay reconstrucción de deltas. No se importa contenido de otra categoría a
 través de la pantalla actual.
 

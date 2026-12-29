@@ -14,8 +14,10 @@ namespace Jadyx::Content {
 using Progress = std::function<void(std::uint64_t, std::uint64_t)>;
 struct ContentFile {
     FileSys::ContentRecord record{};
-    FileSys::VirtualFile file;
+    FileSys::VirtualFile file; ///< What the game reads.
     std::uint64_t program{};
+    /// The NCA itself, for hashing and copying: `file` unless that serves an NCZ's decrypted body.
+    FileSys::VirtualFile original;
 };
 struct InspectedContent {
     Revision revision;

@@ -12,7 +12,7 @@ namespace Core::Crypto {
 /**
  * Opens an NCZBLOCK-compressed NCA (nsz -B / .xcz block format) as a VirtualFile backed by
  * on-demand block decoding. Nothing is written to disk; each read decodes only the blocks it
- * covers and re-encrypts CTR sections. Solid NCZ is not supported.
+ * covers. CTR sections stay decrypted (HasDecryptedSections). Solid NCZ is not supported.
  *
  * @param ncz_file    The raw NCZ payload (e.g. "<id>.ncz" entry from an NSZ/XCZ PFS0).
  * @param output_name Name to give the returned VirtualFile (e.g. "<id>.nca").
@@ -28,7 +28,8 @@ namespace Core::Crypto {
  */
 [[nodiscard]] bool IsBlockCompressedNCZ(const FileSys::VirtualFile& ncz_file);
 
-// Install to NAND: same as DecompressNCZ, but solid NCZ is decoded on demand too.
+// The NCA the NCZ was made from, byte for byte, to hash it or install it to NAND: CTR sections are
+// encrypted, unlike DecompressNCZ's. Solid NCZ is decoded on demand too (and kept in memory).
 [[nodiscard]] FileSys::VirtualFile DecompressNCZForInstall(
     const FileSys::VirtualFile& ncz_file, std::string_view output_name);
 
