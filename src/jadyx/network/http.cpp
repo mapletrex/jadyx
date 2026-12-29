@@ -420,6 +420,32 @@ bool ReadContentRange(const HttpResponseMessage& response, std::uint64_t& first,
     return true;
 }
 
+/// The file's URLs on every server, from where the site sends a download of `url`. The server it
+/// picked is not asked anything: it may be the slow one, or not answer at all. Empty when that is
+/// not a known server; null without an answer.
+std::optional<std::vector<std::string>> FindMirrors(const std::string& url, std::uint64_t have,
+                                                    const MirrorUrls& mirrors, std::stop_token stop) {
+    try {
+        const auto client = MakeClient(true); // Redirects are read, not followed.
+        std::string at = url;
+        for (int hop = 0; hop < 5; ++hop) {
+            // A range, for when it is the file itself that answers.
+            const auto response = SendRange(client, at, have, have, stop, Patience / 2);
+            if (!response) return std::nullopt;
+            const int status = static_cast<int>(response.StatusCode());
+            const auto location = status >= 300 && status < 400 ? response.Headers().Location() : nullptr;
+            response.Close();
+            if (!location) return status == 206 ? mirrors(at) : std::vector<std::string>{};
+            const winrt::Windows::Foundation::Uri base{winrt::to_hstring(at)};
+            at = winrt::to_string(base.CombineUri(location.RawUri()).AbsoluteUri());
+            if (auto urls = mirrors(at); !urls.empty()) return urls;
+        }
+    } catch (const winrt::hresult_error&) {
+        return std::nullopt;
+    }
+    return std::vector<std::string>{};
+}
+
 /// One client for as long as the connection is needed: it reuses what is open to the same server.
 class WebRangeConnection final : public RangeConnection {
 public:
@@ -476,22 +502,14 @@ std::optional<DownloadError> DownloadMirrored(const std::string& url, const fs::
     fs::create_directories(part.parent_path(), ec);
     std::uint64_t have = fs::exists(part, ec) ? fs::file_size(part, ec) : 0;
     if (ec || have >= size) return std::nullopt;
-    std::vector<std::string> urls;
-    try {
-        // One byte tells the server the site picked, the size and whether it gives ranges.
-        const auto client = MakeClient();
-        const auto response = SendRange(client, url, have, have, stop, Patience);
-        if (stop.stop_requested()) return DownloadError::Cancelled;
-        std::uint64_t first = 0, total = 0;
-        if (!response || response.StatusCode() != HttpStatusCode::PartialContent ||
-            !ReadContentRange(response, first, total) || first != have || total != size)
-            return std::nullopt;
-        // After a redirect the answer's request is the last one sent.
-        urls = mirrors(winrt::to_string(response.RequestMessage().RequestUri().AbsoluteUri()));
-        response.Close();
-    } catch (const winrt::hresult_error&) {
-        return std::nullopt;
+    const auto began = have;
+    auto found = FindMirrors(url, have, mirrors, stop);
+    if (stop.stop_requested()) return DownloadError::Cancelled;
+    if (!found) {
+        detail = "no answer from the site";
+        return DownloadError::Network;
     }
+    const auto urls = std::move(*found);
     if (urls.empty()) return std::nullopt;
 
     Md5 hash;
@@ -529,7 +547,10 @@ std::optional<DownloadError> DownloadMirrored(const std::string& url, const fs::
     case MirrorResult::Cancelled: return DownloadError::Cancelled;
     case MirrorResult::Write: detail = "cannot write " + Text(part); return DownloadError::Write;
     case MirrorResult::Busy:
-    case MirrorResult::Network: detail = "servers gave up at " + std::to_string(have); return DownloadError::Network;
+    case MirrorResult::Network:
+        if (have == began) return std::nullopt; // None has it, or gives parts of it.
+        detail = "servers gave up at " + std::to_string(have);
+        return DownloadError::Network;
     }
     if (!out) {
         detail = "cannot write " + Text(part);

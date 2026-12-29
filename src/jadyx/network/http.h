@@ -60,7 +60,7 @@ using MirrorUrls = std::function<std::vector<std::string>(const std::string& sen
 
 /// Download over a few connections and several servers (mirror_download.h), for a file whose
 /// `size` and `md5` are known. It resumes the same `part` and leaves the same one behind. nullopt
-/// when the site does not allow it (no ranges, another size, no known servers): use Download.
+/// when that is not possible (no ranges, another size, no known servers): use Download.
 /// `report` says what the servers gave.
 std::optional<DownloadError> DownloadMirrored(const std::string& url, const std::filesystem::path& part,
                                               const std::string& md5, std::uint64_t size,

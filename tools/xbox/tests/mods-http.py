@@ -33,6 +33,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
+        if kind == "hang":
+            time.sleep(60)
+            return
         wanted = self.headers.get("Range")
         first, last = 0, len(payload) - 1
         if wanted and kind != "whole":
@@ -116,7 +119,9 @@ assert opened < asked, "a connection that is still open is used again"
 run("resumes", [slow, fast], have=9_999_999)
 assert not any(r and r.startswith("bytes=0-") for name, r in requests), "nothing is asked for twice"
 run("one drops, one stalls, one lacks it", [("stall", 5000), ("drop", 5000), ("404",), fast], longest=45)
-run("no ranges: one connection does it", [("whole",), fast], expected="unavailable")
+run("the one the site picked does not answer", [("hang",), ("ok", 4000), ("ok", 4000)], longest=12)
+run("it gives no ranges, another does", [("whole",), fast])
+run("no ranges at all: one connection does it", [("whole",)], expected="unavailable")
 run("asked for fewer requests, one connection goes on", [("ok", 6000), ("429",)], longest=60, expected="done")
 run("nobody has it", [("404",), ("404",)], expected="unavailable")
 run("a wrong file is deleted", [("corrupt",)], expected="checksum")

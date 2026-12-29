@@ -29,6 +29,8 @@ struct Behaviour {
     int status = 206;
     std::size_t drop_after = 0;    ///< The connection ends after this much; 0 for never.
     std::uint64_t claimed_size = 0; ///< In Content-Range; 0 for the real one.
+    bool hangs = false;            ///< Takes the request and never answers.
+    std::size_t silent_after = 0;  ///< Sends nothing more after this much; 0 for never.
 };
 
 class Servers final : public RangeTransport {
@@ -44,10 +46,18 @@ public:
     const std::string file;
 
 private:
+    /// Nothing comes until the request is ended, or for as long as a real one waits.
+    static int Hang(std::stop_token stop) {
+        const auto until = Clock::now() + std::chrono::seconds{20};
+        while (!stop.stop_requested() && Clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds{20});
+        return 0;
+    }
+
     struct Line final : RangeConnection {
         explicit Line(Servers& servers_) : servers{servers_} {}
-        RangeAnswer Open(const std::string& url, std::uint64_t first, std::uint64_t last, std::stop_token) override {
+        RangeAnswer Open(const std::string& url, std::uint64_t first, std::uint64_t last, std::stop_token stop) override {
             const auto& server = servers.behaviour.at(url);
+            if (server.hangs) return {Hang(stop), 0, 0, nullptr};
             if (server.status != 206) return {server.status, 0, 0, nullptr};
             {
                 const std::scoped_lock lock{servers.mutex};
@@ -69,6 +79,7 @@ private:
         }
         std::int64_t Read(char* out, std::size_t size, std::stop_token stop) override {
             if (stop.stop_requested() || (server.drop_after && given >= server.drop_after)) return -1;
+            if (server.silent_after && given >= server.silent_after) return Hang(stop) - 1;
             const auto step = std::max<std::size_t>(1, static_cast<std::size_t>(server.speed * 0.02));
             const auto count = static_cast<std::size_t>(std::min<std::uint64_t>({size, step, end - at}));
             // By the clock: many short sleeps add up to more on Windows.
@@ -173,9 +184,22 @@ int main() {
         Check(!servers.sent.contains("c"), "another file's size is refused");
     }
     {
+        // The one the site chose hangs, another stops halfway: neither holds up the rest for long.
+        Servers servers{file};
+        servers.behaviour = {{"a", {.hangs = true}}, {"b", {.speed = 4e6, .silent_after = 700'000}}, {"c", {4e6}}, {"d", {4e6}}};
+        const auto outcome = Run(servers);
+        Check(outcome.result == MirrorResult::Done && outcome.got == file && outcome.seconds < 9, "silent servers are left behind");
+        servers.behaviour = {{"a", {.hangs = true}}, {"b", {20e6}}};
+        const auto two = Run(servers);
+        Check(two.result == MirrorResult::Done && two.got == file && two.seconds < 6, "one that answers is enough");
+        const auto end = Run(servers, file.size() - 100'000);
+        Check(end.result == MirrorResult::Done && end.got == file && end.seconds < 4, "also for the last bytes");
+    }
+    {
         Servers servers{file};
         servers.behaviour = {{"a", {20e6, 404}}, {"b", {20e6, 0}}};
-        Check(Run(servers).result == MirrorResult::Network, "no server has it");
+        const auto none = Run(servers);
+        Check(none.result == MirrorResult::Network && none.report.failed == 2, "no server has it");
         servers.behaviour = {{"a", {20e6}}, {"b", {20e6, 429}}};
         Check(Run(servers).result == MirrorResult::Busy, "asked for fewer requests");
     }

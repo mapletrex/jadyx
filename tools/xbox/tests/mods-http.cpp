@@ -72,7 +72,8 @@ int Local(int argc, char** argv) {
         },
         detail, report);
     const double seconds = Seconds(std::chrono::steady_clock::now() - start).count();
-    std::cout << Name(result) << " in " << seconds << " s, sent to " << sent << ", servers " << report.tried << ", moved "
+    std::cout << Name(result) << " in " << seconds << " s, sent to " << sent << ", servers " << report.tried << ", failed "
+              << report.failed << ", moved "
               << report.switched << ", best " << report.best << " at " << report.speed / 1024 << " KB/s " << detail << std::endl;
     Require(expected == Name(result), expected.c_str());
     return 0;
@@ -139,7 +140,7 @@ int Live(char** argv) {
             {}, {}, detail, report);
         const double seconds = Seconds(std::chrono::steady_clock::now() - start).count();
         std::cout << "several servers: " << Name(result) << ", " << request.size / 1024.0 / seconds << " KB/s; sent to "
-                  << sent << ", tried " << report.tried << ", moved " << report.switched << ", best "
+                  << sent << ", tried " << report.tried << ", failed " << report.failed << ", moved " << report.switched << ", best "
                   << report.best.substr(0, report.best.find('/', 8)) << " " << detail << std::endl;
         Require(result == Http::DownloadError::None, "the file, checked against the site's MD5");
     }

@@ -45,7 +45,8 @@ struct RangeAnswer {
 class RangeConnection {
 public:
     virtual ~RangeConnection() = default;
-    /// GET with "Range: bytes=first-last".
+    /// GET with "Range: bytes=first-last". `stop` ends this request alone too, when another
+    /// connection took over what it was for; it has to be noticed within a moment.
     virtual RangeAnswer Open(const std::string& url, std::uint64_t first, std::uint64_t last,
                              std::stop_token stop) = 0;
 };
@@ -62,7 +63,7 @@ public:
 
 struct MirrorOptions {
     unsigned connections = 4;             ///< At once, over all servers.
-    std::size_t first_piece = 2u << 20;   ///< Bytes of a connection's first request.
+    std::size_t first_piece = 1u << 20;   ///< Bytes of a connection's first request.
     std::size_t largest_piece = 16u << 20; ///< Later ones are about three seconds' worth, up to this.
     std::size_t memory = 64u << 20;       ///< Pieces held at most, waiting for an earlier one.
     unsigned servers = 8;                 ///< Servers tried at most.
@@ -79,7 +80,8 @@ enum class MirrorResult : std::uint8_t {
 
 struct MirrorReport {
     unsigned tried{};       ///< Servers that were asked for something.
-    unsigned switched{};    ///< Times a slow connection was replaced.
+    unsigned failed{};      ///< Of those, how many were given up: no answer, dropped, not there.
+    unsigned switched{};    ///< Times a slow or silent connection was replaced.
     std::string best;       ///< URL of the server that gave the best speed.
     std::uint64_t speed{};  ///< Its bytes/s over one connection.
 };

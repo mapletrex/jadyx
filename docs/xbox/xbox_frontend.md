@@ -900,13 +900,15 @@ Tercera pestaña, *Explorar*, entre *Instalados* y *Archivos*:
   - Escribe a `LocalCache\mods\downloads\<fuente>-<id>.part` y **reanuda con `Range`** tras
     perder la conexión o cerrar la página.
   - Hasta 3 reintentos con espera de 2, 4 y 8 s.
-  - **Varios servidores** (`network/mirror_download.cpp`, desde 8 MiB y con MD5): GameBanana manda cada
+  - **Varios servidores** (`network/mirror_download.cpp`, desde 2 MiB y con MD5): GameBanana manda cada
     descarga a uno de sus `filecacheNN`, y sus velocidades cambian mucho (de 100 KB/s a 10 MB/s para el
     mismo archivo). Hasta 4 conexiones, las primeras a servidores distintos (`Util/Fileservers`, en
     caché 10 min), bajan trozos de unos 3 s cada uno según su velocidad (de 1 a 16 MiB, 64 MiB en
     memoria) y reutilizan la conexión abierta. Una lenta pasa a un servidor claramente mejor, y la que
     queda libre se lleva el final del trozo que más tardaría. Los trozos se escriben en orden: el
-    `.part` es siempre un principio del archivo, como antes, y se reanuda igual.
+    `.part` es siempre un principio del archivo, como antes, y se reanuda igual. Al servidor elegido
+    por el sitio no se le pregunta nada antes (puede estar colgado: solo se lee la redirección), y lo
+    que un servidor deja 2 s en silencio lo sigue otra conexión.
     Un 429/503 baja a una conexión; sin rangos, con otro tamaño o tras dos fallos, se baja por una sola.
   - Comprueba el **MD5** del sitio (OpenSSL EVP) sobre el archivo entero; si no coincide, lo borra.
   - Espacio comprobado antes, tope de 8 GiB, velocidad y porcentaje en el pie y en la pestaña.
