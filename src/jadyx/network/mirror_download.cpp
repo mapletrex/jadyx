@@ -3,11 +3,14 @@
 #include "jadyx/network/mirror_download.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <list>
+#include <memory>
 #include <mutex>
 #include <optional>
+#include <stop_token>
 #include <system_error>
 #include <thread>
 #include <utility>
@@ -26,12 +29,16 @@ constexpr double Sample = 0.3;
 constexpr double OpenCost = 0.6;
 /// A connection takes over part of another's piece when that saves at least this many seconds.
 constexpr double WorthSplitting = 0.5;
+/// After this long without a byte, the rest of a piece goes to another connection; twice as long
+/// for what was taken over already, or a slow line would only ever begin.
+constexpr double Silence = 2.0;
 
 struct Server {
     std::string url;
     double speed{};     ///< Bytes/s of one connection, the last measured; 0 when unknown.
     unsigned active{};  ///< Connections on it now.
-    unsigned failures{};
+    unsigned failures{}; ///< Since it last gave something.
+    unsigned trouble{};  ///< Times it failed or went silent, ever.
     bool tried{};
     bool bad{};
 };
@@ -39,17 +46,23 @@ struct Server {
 /// One of the parallel connections; used by its own thread and, with the lock, by the others.
 struct Connection {
     Server* server{};
-    double speed{}; ///< Bytes/s on that server, smoothed; 0 when unknown.
+    double speed{};           ///< Bytes/s on that server, smoothed; 0 when unknown.
+    Clock::time_point heard;  ///< When it asked or got something last.
+    std::stop_source request; ///< Ends the request it is waiting for.
 };
 
+/// Kept by the window and by the connection that fills it: one whose piece was completed for it may
+/// still be writing to the part of `data` that no longer counts.
 struct Piece {
     std::uint64_t first{};
     std::vector<char> data;
     std::size_t filled{};
     std::size_t limit{}; ///< Bytes it is made of: less than `data` once another took over its end.
-    const Connection* owner{};
-    bool ready{};
+    Connection* owner{}; ///< Null when it is ready.
+    double silence = Silence;
+    [[nodiscard]] bool Ready() const { return !owner; }
 };
+using PiecePtr = std::shared_ptr<Piece>;
 
 class Job {
 public:
@@ -65,14 +78,16 @@ public:
         const std::stop_callback forward{outside, [this] { stop.request_stop(); }};
         const std::stop_callback wake_all{stop.get_token(), [this] {
                                               const std::scoped_lock lock{mutex};
+                                              for (auto& connection : connections) connection.request.request_stop();
                                               wake.notify_all();
                                           }};
-        const auto count = std::clamp<std::uint64_t>((total - next + ReadSize - 1) / ReadSize, 1,
-                                                     std::max(options.connections, 1u));
+        // All of them for a small rest as well: one that has nothing to do opens nothing, and is there
+        // when a server does not answer.
+        const auto count = std::max(options.connections, 1u);
         {
             std::vector<std::jthread> threads;
             try {
-                for (std::uint64_t i = 0; i < count; ++i) threads.emplace_back([this] { Work(); });
+                for (unsigned i = 0; i < count; ++i) threads.emplace_back([this] { Work(); });
             } catch (const std::system_error&) {
                 // Fewer connections are fine, none is not.
                 if (threads.empty()) return MirrorResult::Network;
@@ -82,6 +97,7 @@ public:
         report.switched = switched;
         for (const auto& server : servers) {
             report.tried += server.tried ? 1 : 0;
+            report.failed += server.bad ? 1 : 0;
             if (!server.bad && server.speed > static_cast<double>(report.speed)) {
                 report.speed = static_cast<std::uint64_t>(server.speed);
                 report.best = server.url;
@@ -113,8 +129,8 @@ private:
         try {
             Connection& connection = Connect();
             const auto line = transport.Connect();
-            while (Piece* piece = Take(connection)) {
-                if (!Fetch(connection, *line, *piece) || !Deliver(*piece)) break;
+            while (const auto piece = Take(connection)) {
+                if (!Fetch(connection, *line, *piece) || !Deliver(connection, *piece)) break;
             }
         } catch (...) {
             // Out of memory, or WinRT's own exception type: the download ends, the app does not.
@@ -132,9 +148,11 @@ private:
     // --- What to fetch -----------------------------------------------------------------------
 
     /// The next piece, or part of another connection's; null when nothing is left to fetch.
-    Piece* Take(Connection& connection) {
+    PiecePtr Take(Connection& connection) {
         std::unique_lock lock{mutex};
         while (!stop.stop_requested()) {
+            // What a silent server owes comes before anything new: all that follows waits for it.
+            if (auto piece = TakeOver(connection)) return piece;
             if (next < total) {
                 // About three seconds' worth: a new request is cheap next to it, and a server that
                 // slows down does not hold much.
@@ -144,19 +162,15 @@ private:
                 const auto size = static_cast<std::size_t>(std::min<std::uint64_t>(
                     std::clamp(wanted, least, options.largest_piece), total - next));
                 if (window.empty() || held + size <= options.memory) {
-                    auto& piece = window.emplace_back();
-                    piece.first = next;
-                    piece.data.resize(size);
-                    piece.limit = size;
-                    piece.owner = &connection;
+                    auto piece = NewPiece(next, size, connection);
                     next += size;
-                    held += size;
-                    return &piece;
+                    window.push_back(piece);
+                    return piece;
                 }
             }
-            if (Piece* const piece = Split(connection)) return piece;
+            if (auto piece = Split(connection)) return piece;
             if (next == total && std::all_of(window.begin(), window.end(),
-                                             [](const Piece& piece) { return piece.ready; }))
+                                             [](const PiecePtr& piece) { return piece->Ready(); }))
                 return nullptr;
             // A connection still at work may slow down or drop: be there to help.
             wake.wait_for(lock, std::chrono::milliseconds{200});
@@ -164,43 +178,84 @@ private:
         return nullptr;
     }
 
+    PiecePtr NewPiece(std::uint64_t first, std::size_t size, Connection& owner) {
+        auto piece = std::make_shared<Piece>();
+        piece->first = first;
+        piece->data.resize(size);
+        piece->limit = size;
+        piece->owner = &owner;
+        owner.heard = Clock::now(); // Its time starts here, however long it was idle.
+        held += size;
+        return piece;
+    }
+
+    /// The rest of the first piece whose server has gone silent, when there is another to ask.
+    PiecePtr TakeOver(Connection& connection) {
+        for (auto it = window.begin(); it != window.end(); ++it) {
+            auto& piece = **it;
+            if (piece.Ready() || piece.filled == piece.limit || !Silent(*piece.owner, piece.silence)) continue;
+            Server* const silent = piece.owner->server;
+            if (connection.speed <= 0 && std::none_of(servers.begin(), servers.end(), [&](const Server& server) {
+                    return !server.bad && &server != silent && (!server.tried || server.speed > 0);
+                }))
+                continue;
+            auto rest = NewPiece(piece.first + piece.filled, piece.limit - piece.filled, connection);
+            rest->silence = piece.silence * 2;
+            if (silent) silent->speed = 0; // Leaving it, the owner counts the failure.
+            piece.owner->request.request_stop();
+            piece.owner = nullptr;
+            piece.limit = piece.filled;
+            window.insert(std::next(it), rest);
+            ++switched;
+            return rest;
+        }
+        return nullptr;
+    }
+
+    static bool Silent(const Connection& connection, double seconds) {
+        return Seconds{Clock::now() - connection.heard}.count() >= seconds;
+    }
+
     /// Takes the end of the piece that would be complete last, when that is worth another request.
-    Piece* Split(const Connection& connection) {
+    PiecePtr Split(Connection& connection) {
         const Server* const best = Best(nullptr);
         auto slowest = window.end();
         double longest = 0;
         for (auto it = window.begin(); it != window.end(); ++it) {
-            const auto left = static_cast<double>(it->limit - it->filled);
-            if (it->ready || !it->owner || left < 2.0 * ReadSize) continue;
-            const double seconds = left / std::max(it->owner->speed, 1024.0);
-            if (seconds > longest && it->owner->speed > 0) {
+            const auto& piece = **it;
+            const auto left = static_cast<double>(piece.limit - piece.filled);
+            if (piece.Ready() || piece.owner->speed <= 0 || left < 2.0 * ReadSize) continue;
+            const double seconds = left / std::max(piece.owner->speed, 1024.0);
+            if (seconds > longest) {
                 longest = seconds;
                 slowest = it;
             }
         }
         if (slowest == window.end()) return nullptr;
-        const double theirs = slowest->owner->speed;
+        auto& slow = **slowest;
+        const double theirs = slow.owner->speed;
         const double mine = best && best->speed > 0 ? Share(*best, best->active) : theirs;
-        const auto left = static_cast<double>(slowest->limit - slowest->filled);
+        const auto left = static_cast<double>(slow.limit - slow.filled);
         if (OpenCost + left / (theirs + mine) + WorthSplitting > longest) return nullptr;
         // Both should end together. What the other is reading now stays its own.
-        const auto keep = slowest->filled + std::max(ReadSize, static_cast<std::size_t>(left * theirs / (theirs + mine)));
-        if (keep + ReadSize > slowest->limit) return nullptr;
-        Piece piece;
-        piece.first = slowest->first + keep;
-        piece.limit = slowest->limit - keep;
-        piece.data.resize(piece.limit);
-        piece.owner = &connection;
-        slowest->limit = keep;
-        held += piece.data.size();
-        return &*window.insert(std::next(slowest), std::move(piece));
+        const auto keep = slow.filled + std::max(ReadSize, static_cast<std::size_t>(left * theirs / (theirs + mine)));
+        if (keep + ReadSize > slow.limit) return nullptr;
+        auto piece = NewPiece(slow.first + keep, slow.limit - keep, connection);
+        slow.limit = keep;
+        window.insert(std::next(slowest), piece);
+        return piece;
     }
 
     // --- Where from --------------------------------------------------------------------------
 
+    /// Its speed, for less when it stops now and then.
+    static double Worth(const Server& server) {
+        return server.speed / (1.0 + 3.0 * server.trouble);
+    }
+
     /// What one more connection may get from a server that has `others` already.
     static double Share(const Server& server, unsigned others) {
-        return server.speed / (1.0 + 0.5 * others);
+        return Worth(server) / (1.0 + 0.5 * others);
     }
 
     /// The best server measured, for a connection on `current` (null for none).
@@ -221,20 +276,21 @@ private:
     /// One more to try, as long as what is known is slow; one at a time after the first few.
     Server* Untried(double known) {
         unsigned tried = 0;
-        bool measuring = false;
         Server* found = nullptr;
         for (auto& server : servers) {
             tried += server.tried ? 1 : 0;
-            measuring |= server.tried && !server.bad && server.active && server.speed <= 0;
             if (!server.tried && !found) found = &server;
         }
         if (!found) return nullptr;
         if (tried < options.connections) return found;
+        const bool measuring = std::any_of(connections.begin(), connections.end(), [](const Connection& c) {
+            return c.server && c.server->active && c.server->speed <= 0 && !Silent(c, Silence / 2);
+        });
         return tried < options.servers && known < options.slow && !measuring ? found : nullptr;
     }
 
     /// The server for a connection's next request; null when none is left.
-    Server* Choose(Connection& connection, Server* wanted) {
+    Server* Choose(Connection& connection, const Piece& piece, Server* wanted) {
         const std::scoped_lock lock{mutex};
         Server* chosen = wanted && !wanted->bad ? wanted : nullptr;
         if (!chosen) {
@@ -244,7 +300,9 @@ private:
             // Staying is free of surprises: another has to be clearly better.
             if (current && current->speed > 0 && Share(*current, current->active) * 1.3 >= known) chosen = current;
             else chosen = best;
-            if (Server* const untried = Untried(best ? best->speed : 0); untried && (!current || !chosen)) chosen = untried;
+            // What was taken over is late already: no experiments with it.
+            if (!chosen || (!current && piece.silence <= Silence))
+                if (Server* const untried = Untried(best ? Worth(*best) : 0)) chosen = untried;
         }
         if (!chosen) // Nothing measured yet, or only what failed once: the least used.
             for (auto& server : servers)
@@ -254,6 +312,9 @@ private:
         connection.server = chosen;
         chosen->tried = true;
         ++chosen->active;
+        connection.heard = Clock::now();
+        connection.request = std::stop_source{};
+        if (stop.stop_requested()) connection.request.request_stop();
         return chosen;
     }
 
@@ -266,14 +327,18 @@ private:
             if (share > connection.speed * 1.5 && OpenCost + left / share < stay * 0.8) return best;
             if (share >= options.slow) return nullptr;
         }
-        if (connection.speed >= options.slow || stay < 3 * OpenCost) return nullptr;
-        return Untried(connection.speed);
+        if (stay < 3 * OpenCost) return nullptr;
+        return Untried(std::min(connection.speed, Worth(*connection.server)));
     }
 
     void Leave(Connection& connection, bool failed, bool useless) {
         const std::scoped_lock lock{mutex};
         auto& server = *connection.server;
         --server.active;
+        if (failed) {
+            server.speed = 0;
+            ++server.trouble;
+        }
         if (failed && ++server.failures >= MaxFailures) useless = true;
         if (useless) server.bad = true;
         if (failed || useless) {
@@ -286,23 +351,23 @@ private:
 
     /// Fills a piece, moving between servers as needed; false when the download is over.
     bool Fetch(Connection& connection, RangeConnection& line, Piece& piece) {
-        const auto token = stop.get_token();
         Server* wanted = nullptr;
-        while (!token.stop_requested()) {
+        while (!stop.stop_requested()) {
             std::uint64_t first = 0, last = 0;
             {
                 const std::scoped_lock lock{mutex};
-                if (piece.filled >= piece.limit) return true;
+                if (piece.owner != &connection || piece.filled >= piece.limit) return true;
                 first = piece.first + piece.filled;
                 last = piece.first + piece.limit - 1;
             }
-            Server* const server = Choose(connection, std::exchange(wanted, nullptr));
+            Server* const server = Choose(connection, piece, std::exchange(wanted, nullptr));
             if (!server) {
                 Fail(MirrorResult::Network);
                 return false;
             }
+            const auto token = connection.request.get_token();
             auto answer = line.Open(server->url, first, last, token);
-            if (token.stop_requested()) {
+            if (stop.stop_requested()) {
                 Leave(connection, false, false);
                 return false;
             }
@@ -328,24 +393,36 @@ private:
         auto since = Clock::now();
         std::size_t bytes = 0;
         unsigned samples = 0;
+        {
+            const std::scoped_lock lock{mutex};
+            connection.heard = since;
+        }
         while (true) {
-            std::size_t room = 0;
+            std::size_t at = 0, room = 0;
             {
                 const std::scoped_lock lock{mutex};
-                room = std::min(ReadSize, piece.limit - piece.filled);
+                if (piece.owner != &connection) return !token.stop_requested(); // Another has it now.
+                at = piece.filled;
+                room = std::min(ReadSize, piece.limit - at);
             }
             if (room == 0) return true;
-            const auto count = stream.Read(piece.data.data() + piece.filled, room, token);
-            if (count <= 0) return token.stop_requested();
+            const auto count = stream.Read(piece.data.data() + at, room, token);
+            if (count <= 0) return stop.stop_requested();
+            const auto now = Clock::now();
             {
-                const std::scoped_lock lock{progress_mutex};
+                const std::scoped_lock lock{mutex};
+                if (piece.owner != &connection) return !token.stop_requested();
+                connection.heard = now;
+                piece.filled += static_cast<std::size_t>(count);
                 arrived += static_cast<std::uint64_t>(count);
-                if (progress) progress(arrived);
+            }
+            if (progress) {
+                const std::scoped_lock lock{progress_mutex};
+                progress(arrived);
             }
             const std::scoped_lock lock{mutex};
-            piece.filled += static_cast<std::size_t>(count);
             bytes += static_cast<std::size_t>(count);
-            const double seconds = std::max(Seconds{Clock::now() - since}.count(), 0.001);
+            const double seconds = std::max(Seconds{now - since}.count(), 0.001);
             const bool full = piece.filled == piece.limit;
             // The rest of a piece says little, unless the whole piece took no longer than that: a
             // server that fast is the one to find.
@@ -355,7 +432,7 @@ private:
             connection.speed = connection.speed <= 0 || rising ? speed : connection.speed * 0.5 + speed * 0.5;
             connection.server->speed = connection.speed;
             connection.server->failures = 0;
-            since = Clock::now();
+            since = now;
             bytes = 0;
             ++samples;
             // A connection that is still speeding up is not judged yet.
@@ -369,22 +446,20 @@ private:
     }
 
     /// Hands over the pieces that are next in the file; false when the download is over.
-    bool Deliver(Piece& piece) {
+    bool Deliver(const Connection& connection, Piece& filled) {
         std::unique_lock lock{mutex};
-        piece.ready = true;
-        piece.owner = nullptr;
+        if (filled.owner == &connection) filled.owner = nullptr;
         wake.notify_all();
         if (delivering) return !stop.stop_requested(); // The thread doing it takes this one as well.
         delivering = true;
-        while (!window.empty() && window.front().ready && !failure) {
-            const auto data = std::move(window.front().data);
-            const auto size = window.front().limit;
+        while (!window.empty() && window.front()->Ready() && !failure) {
+            const auto piece = std::move(window.front());
             window.pop_front();
             lock.unlock();
-            const bool taken = sink(data.data(), size);
+            const bool taken = piece->limit == 0 || sink(piece->data.data(), piece->limit);
             if (!taken) Fail(MirrorResult::Write);
             lock.lock();
-            held -= data.size();
+            held -= piece->data.size();
             wake.notify_all();
             if (!taken) break;
         }
@@ -399,19 +474,19 @@ private:
     const MirrorOptions options;
 
     std::stop_source stop;
-    std::mutex mutex; ///< Guards all below but `arrived`, and what connections and pieces hold.
+    std::mutex mutex; ///< Guards what follows up to `progress_mutex`, and what connections and pieces hold.
     std::condition_variable wake;
     std::list<Server> servers;
     std::list<Connection> connections;
-    std::list<Piece> window; ///< In file order; the first is the next to hand over.
+    std::list<PiecePtr> window; ///< In file order; the first is the next to hand over.
     std::size_t held{};      ///< Bytes the window's pieces take in memory.
     std::uint64_t next{};    ///< First byte no piece covers yet.
     std::optional<MirrorResult> failure;
     unsigned switched{};
     bool delivering{};
 
-    std::mutex progress_mutex;
-    std::uint64_t arrived{};
+    std::mutex progress_mutex; ///< One `progress` at a time.
+    std::atomic<std::uint64_t> arrived{};
 };
 
 } // namespace

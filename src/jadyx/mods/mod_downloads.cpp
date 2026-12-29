@@ -23,7 +23,7 @@ constexpr std::uint64_t MaxArchive = 8ull << 30;
 /// Tries after the first when the connection drops, waiting 2, 4 and 8 s before each.
 constexpr int Retries = 3;
 /// From here several servers are worth their extra requests.
-constexpr std::uint64_t MirrorsFrom = 8ull << 20;
+constexpr std::uint64_t MirrorsFrom = 2ull << 20;
 /// GameBanana's list of file servers is asked for again after this many minutes.
 constexpr int ServersMinutes = 10;
 
@@ -180,8 +180,8 @@ void ModDownloads::Run(DownloadRequest request, std::stop_token stop) {
                 const auto got = Web::DownloadMirrored(request.url, part, request.md5, request.size, mirrors,
                                                        local.get_token(), progress, detail, report);
                 if (got)
-                    LOG_INFO(Frontend, "Mods: {} from {} servers, {} slow connections moved, best {} KB/s from {}",
-                             request.key, report.tried, report.switched, report.speed / 1024, report.best);
+                    LOG_INFO(Frontend, "Mods: {} from {} servers ({} failed), {} slow connections moved, best {} KB/s from {}",
+                             request.key, report.tried, report.failed, report.switched, report.speed / 1024, report.best);
                 mirrored = got ? mirrored - 1 : 0;
                 if (got) {
                     result = *got;
