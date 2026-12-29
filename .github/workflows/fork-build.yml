@@ -90,6 +90,26 @@ jobs:
           $text | Where-Object { "$_" -match '^(FAIL|PASS|TCP loopback|.*error )' } | ForEach-Object { "::notice title=portal::$_" }
           exit $code
 
+      # Save Guardian's versions, compiled with what the app's own build treats as errors, and the
+      # policies behind smooth play.
+      - name: Saves and play policies
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe" -latest -products * -property installationPath
+          $out = 'build-uwp/test-results/saves'
+          New-Item -ItemType Directory -Force $out | Out-Null
+          $strict = '/W4 /we4189 /we4265 /we4388 /we4389 /we4456 /we4457 /we4458 /we4459 /we4505 /we5038 /we5233 /we5245'
+          Set-Content -Encoding ascii "$out/build.cmd" @(
+              '@echo off', "call `"$vs\VC\Auxiliary\Build\vcvarsall.bat`" x64",
+              "cl /nologo /O2 /MD $strict /std:c++20 /EHsc /utf-8 /DNOMINMAX /I src tools/xbox/tests/save-vault.cpp src/jadyx/library/save_vault.cpp src/jadyx/library/save_zip.cpp src/jadyx/mods/mod_layout.cpp /Fo:$out/ /Fe:$out/save-vault.exe || exit /b 1",
+              "$out\save-vault.exe || exit /b 1".Replace('/b', '#b').Replace('/', '\').Replace('#b', '/b'),
+              "cl /nologo /O2 /MD /UNDEBUG /std:c++20 /EHsc /utf-8 /DNOMINMAX /I src tools/xbox/tests/pipeline-residency.cpp /Fo:$out/ /Fe:$out/pipeline-residency.exe || exit /b 1",
+              "$out\pipeline-residency.exe || exit /b 1".Replace('/b', '#b').Replace('/', '\').Replace('#b', '/b'))
+          & "$env:SystemRoot/System32/cmd.exe" /d /c "$out\build.cmd".Replace('/', '\') 2>&1 | Tee-Object -Variable text
+          $code = $LASTEXITCODE
+          $text | Where-Object { "$_" -match '^(FAIL|PASS|.*error )' } | ForEach-Object { "::notice title=saves::$_" }
+          exit $code
+
       # The page is one long literal: a compiler that refuses it should do so now, not in an hour.
       - name: Portal page as C++
         shell: cmd

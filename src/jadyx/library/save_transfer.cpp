@@ -1,11 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2026 Jadyx Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "jadyx/library/save_transfer.h"
+#include "jadyx/library/save_zip.h"
 
 #include <algorithm>
-#include <array>
-#include <chrono>
-#include <ctime>
 #include <cstdio>
 #include <fstream>
 #include <map>
@@ -242,52 +240,6 @@ std::string ArchiveWord(Mods::ArchiveError error) {
     return "archive";
 }
 
-// A ZIP of stored entries: the save is small and libarchive is linked here only to read.
-constexpr std::array<std::uint32_t, 256> CrcTable = [] {
-    std::array<std::uint32_t, 256> table{};
-    for (std::uint32_t i = 0; i < 256; ++i) {
-        std::uint32_t value = i;
-        for (int bit = 0; bit < 8; ++bit) value = (value & 1) ? 0xEDB88320u ^ (value >> 1) : value >> 1;
-        table[i] = value;
-    }
-    return table;
-}();
-
-std::uint32_t Crc32(std::string_view data) {
-    std::uint32_t crc = 0xFFFFFFFFu;
-    for (const unsigned char c : data) crc = CrcTable[(crc ^ c) & 0xFF] ^ (crc >> 8);
-    return crc ^ 0xFFFFFFFFu;
-}
-
-void Put16(std::string& out, std::uint32_t value) {
-    out += static_cast<char>(value & 0xFF);
-    out += static_cast<char>((value >> 8) & 0xFF);
-}
-
-void Put32(std::string& out, std::uint32_t value) {
-    Put16(out, value & 0xFFFF);
-    Put16(out, value >> 16);
-}
-
-struct ZipEntry {
-    std::string name; ///< '/'-separated, ending in '/' for a folder.
-    fs::path path;
-    std::uint64_t size{};
-};
-
-std::pair<std::uint16_t, std::uint16_t> DosNow() {
-    const auto now = std::time(nullptr);
-    std::tm local{};
-#ifdef _WIN32
-    localtime_s(&local, &now);
-#else
-    localtime_r(&now, &local);
-#endif
-    const auto time = (local.tm_hour << 11) | (local.tm_min << 5) | (local.tm_sec / 2);
-    const auto date = (std::max(local.tm_year - 80, 0) << 9) | ((local.tm_mon + 1) << 5) | local.tm_mday;
-    return {static_cast<std::uint16_t>(time), static_cast<std::uint16_t>(date)};
-}
-
 } // namespace
 
 SavePlan PlanSaveImport(const std::vector<Mods::ArchiveItem>& items, std::uint64_t application,
@@ -387,100 +339,6 @@ SavePlan PlanSaveImport(const std::vector<Mods::ArchiveItem>& items, std::uint64
     return plan;
 }
 
-std::string ExportSaveFolder(const fs::path& folder, std::string& zip) {
-    zip.clear();
-    std::error_code ec;
-    if (!fs::is_directory(folder, ec)) return "no_save";
-    std::vector<ZipEntry> entries;
-    std::uint64_t total = 0;
-    bool any_file = false;
-    for (fs::recursive_directory_iterator it{folder, ec}, end; it != end; it.increment(ec)) {
-        if (ec) return "disk";
-        if (it->is_symlink(ec)) {
-            it.disable_recursion_pending();
-            continue;
-        }
-        const auto relative = Utf8(it->path().lexically_relative(folder));
-        if (it->is_directory(ec)) {
-            entries.push_back({relative + "/", {}, 0});
-        } else if (it->is_regular_file(ec)) {
-            const auto size = it->file_size(ec);
-            if (ec) return "disk";
-            entries.push_back({relative, it->path(), size});
-            total += size;
-            any_file = true;
-        } else {
-            continue;
-        }
-        if (entries.size() > SaveMaxFiles || total > SaveMaxExportBytes) return "save_limit";
-    }
-    if (ec) return "disk";
-    if (!any_file) return "no_save";
-    std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) { return a.name < b.name; });
-
-    const auto [time, date] = DosNow();
-    std::string central;
-    zip.reserve(static_cast<std::size_t>(total) + entries.size() * 128);
-    for (const auto& entry : entries) {
-        std::string data;
-        if (!entry.path.empty()) {
-            std::ifstream file{entry.path, std::ios::binary};
-            data.resize(static_cast<std::size_t>(entry.size));
-            if (!file || !file.read(data.data(), static_cast<std::streamsize>(data.size()))) {
-                zip.clear();
-                return "disk";
-            }
-        }
-        const auto crc = Crc32(data);
-        const auto offset = static_cast<std::uint32_t>(zip.size());
-        const auto size = static_cast<std::uint32_t>(data.size());
-        const bool directory = entry.name.ends_with('/');
-        // Local header: stored, UTF-8 names (bit 11).
-        Put32(zip, 0x04034B50);
-        Put16(zip, 20);
-        Put16(zip, 0x0800);
-        Put16(zip, 0);
-        Put16(zip, time);
-        Put16(zip, date);
-        Put32(zip, crc);
-        Put32(zip, size);
-        Put32(zip, size);
-        Put16(zip, static_cast<std::uint32_t>(entry.name.size()));
-        Put16(zip, 0);
-        zip += entry.name;
-        zip += data;
-        Put32(central, 0x02014B50);
-        Put16(central, 20);
-        Put16(central, 20);
-        Put16(central, 0x0800);
-        Put16(central, 0);
-        Put16(central, time);
-        Put16(central, date);
-        Put32(central, crc);
-        Put32(central, size);
-        Put32(central, size);
-        Put16(central, static_cast<std::uint32_t>(entry.name.size()));
-        Put16(central, 0);
-        Put16(central, 0);
-        Put16(central, 0);
-        Put16(central, 0);
-        Put32(central, directory ? 0x10 : 0);
-        Put32(central, offset);
-        central += entry.name;
-    }
-    const auto central_offset = static_cast<std::uint32_t>(zip.size());
-    zip += central;
-    Put32(zip, 0x06054B50);
-    Put16(zip, 0);
-    Put16(zip, 0);
-    Put16(zip, static_cast<std::uint32_t>(entries.size()));
-    Put16(zip, static_cast<std::uint32_t>(entries.size()));
-    Put32(zip, static_cast<std::uint32_t>(central.size()));
-    Put32(zip, central_offset);
-    Put16(zip, 0);
-    return {};
-}
-
 std::string ImportSaveArchive(const fs::path& archive, std::uint64_t application, const fs::path& target,
                               const fs::path& backups, std::stop_token stop, const Mods::ArchiveProgress& progress,
                               std::string* log) {
@@ -519,32 +377,8 @@ std::string ImportSaveArchive(const fs::path& archive, std::uint64_t application
         return fail(ArchiveWord(extracted), {}, detail);
     }
 
-    fs::path backup;
-    if (fs::exists(target, ec)) {
-        const auto stamp = std::chrono::duration_cast<std::chrono::seconds>(
-                               std::chrono::system_clock::now().time_since_epoch()).count();
-        backup = backups / TitleName(application) / std::to_string(stamp);
-        for (int n = 2; fs::exists(backup, ec); ++n)
-            backup = backups / TitleName(application) / (std::to_string(stamp) + "-" + std::to_string(n));
-        fs::create_directories(backup.parent_path(), ec);
-        fs::rename(target, backup, ec);
-        if (ec) {
-            std::error_code undo;
-            fs::remove_all(staging, undo);
-            return fail("disk", {}, "cannot back up the save: " + ec.message());
-        }
-    }
-    fs::rename(staging, target, ec);
-    if (ec) {
-        std::error_code undo;
-        if (!backup.empty()) fs::rename(backup, target, undo);
-        fs::remove_all(staging, undo);
-        return fail("disk", {}, "cannot place the save: " + ec.message());
-    }
-    if (log)
-        *log = std::to_string(plan.files.size()) + " files, " + std::to_string(plan.bytes) + " bytes" +
-               (backup.empty() ? "" : ", the previous save kept in " + Utf8(backup));
-    return {};
+    return PlaceSave(staging, application, target, backups,
+                     std::to_string(plan.files.size()) + " files, " + std::to_string(plan.bytes) + " bytes", log);
 }
 
 } // namespace Jadyx

@@ -533,6 +533,34 @@ estado del servidor para confirmar el resultado y recuperar subidas parciales.
 La descarga ZIP usa la ruta de exportacion aunque haya una subida ajena activa.
 Si el servidor devuelve un conflicto, la pestaña Partida muestra el error.
 
+### Save Guardian: versiones de cada partida
+
+`save_vault.{h,cpp}` guarda versiones de la partida de cada juego sin que el jugador haga nada: al
+terminar un juego y, para lo que cambió sin copia (cierre desde el menú de la consola, fallo), al
+abrir la biblioteca. La partida del juego en marcha no se lee. Cada versión es un `.zip` sin
+comprimir `<hora unix>-<usuario>-<contenido>.zip`, escrito aparte y renombrado, en
+`LocalState/.../save-guardian/<id>` y, si existe, en `D:\DevelopmentFiles\Jadyx\saves\<id>`.
+
+- Solo hay versión nueva si cambia el contenido (no la fecha de los archivos).
+- Se conservan las 10 últimas y la última de cada uno de los 14 días más recientes con partidas,
+  por usuario; 512 MiB por juego como máximo, nunca menos de dos.
+- Cada lectura comprueba los CRC y el nombre: una copia dañada no se restaura; se prueba la otra.
+- D: sobrevive a una desinstalación: un juego sin partida y sin versiones de esta instalación
+  recupera la última. **Cambiar el tamaño del Dev storage borra las dos copias**: por eso la
+  biblioteca del portal avisa cuando hay progreso sin descargar.
+
+Rutas (con sesión):
+- `GET /api/v1/library` añade `saves: {saves, pending, downloaded}`.
+- `GET /api/v1/library/<id>/saves` y `/saves/<versión>`: lista y `.zip` de una versión.
+- `POST /api/v1/library/<id>/saves/<versión>/restore`: usa el trabajo de las eliminaciones con
+  destino `save`; antes guarda la partida actual como versión y descarta las sesiones Pulse.
+- `GET /api/v1/saves`: todas las partidas en `Jadyx-saves.zip`, una carpeta por id. Cuenta como
+  descargado solo cuando el navegador recibió el último byte. `X-Jadyx-Skipped` dice cuántos juegos
+  no cupieron (límites de `SaveMaxExportBytes` y `SaveMaxFiles`).
+
+«Cargar una copia» lee el índice del zip en el navegador y lo sube a la pestaña Partida de cada
+juego instalado que contiene. Pruebas: `save-vault.cpp`, `library-tests.h`, `network-portal-page.cjs`.
+
 ## Galería — capturas del menú del juego
 
 La pestaña Galería aparece cuando `status.gallery` es true (PortalGallery configurada).

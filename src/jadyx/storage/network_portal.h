@@ -89,6 +89,28 @@ struct PortalContent {
     bool developer{}; ///< The console's copy is on D: (only with `internal`).
 };
 
+/// One kept version of a game's save (library/save_vault.h).
+struct PortalSaveVersion {
+    std::string id;
+    std::int64_t time{}; ///< Unix seconds.
+    std::uint64_t bytes{};
+    bool mine{}; ///< Of the console's current user.
+};
+
+/// How much of the player's progress is only on the console.
+struct PortalSavesStatus {
+    std::size_t saves{}, pending{}; ///< Games with a save; those that changed since the last download.
+    std::int64_t downloaded{};      ///< Unix seconds, 0 for never.
+};
+
+/// Every save in one .zip.
+struct PortalSavesExport {
+    std::string error; ///< Error word, empty on success.
+    std::string zip;
+    std::size_t skipped{};      ///< Games that do not fit in it.
+    std::function<void()> sent; ///< Called once the browser has all of it.
+};
+
 /// Read-only library view supplied by the coordinator. Every callback runs on a portal
 /// worker, must be thread safe and must outlive the server.
 struct PortalLibrary {
@@ -100,6 +122,11 @@ struct PortalLibrary {
     std::function<std::string(std::uint64_t, std::string&)> save_export;
     /// The game's shader list file, empty when it has none yet.
     std::function<std::filesystem::path(std::uint64_t)> shaders_export;
+    /// The kept versions of the game's save, newest first, and one of them as a .zip (error word).
+    std::function<std::vector<PortalSaveVersion>(std::uint64_t)> save_versions;
+    std::function<std::string(std::uint64_t, const std::string& id, std::string&)> save_version;
+    std::function<PortalSavesStatus()> saves_status;
+    std::function<PortalSavesExport()> saves_export;
 };
 
 struct PortalAmiiboFile {

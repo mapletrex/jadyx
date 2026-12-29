@@ -167,6 +167,28 @@ PortalLibrary PortalLibrarySource::View() {
         .shaders_export = [this](std::uint64_t application) -> std::filesystem::path {
             return Find(application) ? ShaderFolder(application) / "d3d12.bin" : std::filesystem::path{};
         },
+        .save_versions = [](std::uint64_t application) {
+            std::vector<PortalSaveVersion> list;
+            for (const auto& version : SaveBackup::Versions(application))
+                list.push_back({.id = version.id, .time = version.time, .bytes = version.bytes, .mine = version.mine});
+            return list;
+        },
+        .save_version = [](std::uint64_t application, const std::string& id, std::string& zip) {
+            return SaveBackup::ReadVersion(application, id, zip);
+        },
+        .saves_status = [] {
+            const auto status = SaveBackup::GuardianStatus();
+            return PortalSavesStatus{.saves = status.saves, .pending = status.pending, .downloaded = status.downloaded};
+        },
+        .saves_export = [] {
+            PortalSavesExport all;
+            std::vector<std::pair<std::uint64_t, std::string>> versions;
+            std::vector<std::uint64_t> skipped;
+            all.error = SaveBackup::DownloadAll(all.zip, versions, skipped);
+            all.skipped = skipped.size();
+            all.sent = [versions = std::move(versions)] { SaveBackup::NoteDownloaded(versions); };
+            return all;
+        },
     };
 }
 
@@ -176,6 +198,13 @@ std::optional<PortalLibrarySource::Game> PortalLibrarySource::Find(std::uint64_t
         [&](const auto& g) { return g.info.program_id == application; });
     if (found == games.end()) return std::nullopt;
     return *found;
+}
+
+/// A kept session holds the game as it was with the old save: resumed, it would write that state
+/// over the save just loaded.
+void PortalLibrarySource::DiscardSessions(const Game& game) {
+    for (const auto& path : game.files.launch_paths) PulseSessions::Discard(path);
+    PulseSessions::Discard(game.launch_path);
 }
 
 std::string PortalLibrarySource::Install(const std::filesystem::path& package, const std::string& tag,
@@ -192,12 +221,7 @@ std::string PortalLibrarySource::Install(const std::filesystem::path& package, c
     };
     if (tag.starts_with("save:")) {
         const auto error = ImportSave(package, application, stop, report);
-        // A kept session holds the game as it was with the old save: resumed, it would write that
-        // state over the save just loaded.
-        if (error.empty()) {
-            for (const auto& path : game->files.launch_paths) PulseSessions::Discard(path);
-            PulseSessions::Discard(game->launch_path);
-        }
+        if (error.empty()) DiscardSessions(*game);
         return error;
     }
     return Content::ImportUploadedContent(package, tag.starts_with("update:") ? Content::Kind::Update : Content::Kind::Dlc,
@@ -210,6 +234,11 @@ std::string PortalLibrarySource::Remove(const PortalRemoval& removal, std::stop_
     if (!game) return "game";
     if (removal.content.empty()) return RemoveGame(root, game->files);
     if (removal.destination.empty()) return Content::RemoveContent(removal.application, removal.content);
+    if (removal.destination == "save") {
+        const auto error = SaveBackup::RestoreVersion(removal.application, removal.content);
+        if (error.empty()) DiscardSessions(*game);
+        return error;
+    }
     const auto report = [&](std::uint64_t done, std::uint64_t total) {
         Progress(done, total);
         if (progress) progress(done, total);

@@ -590,7 +590,13 @@ protocol: [docs/xbox/xbox_network_portal.md](docs/xbox/xbox_network_portal.md) (
 
 #### Saves
 
-In the portal's **Library**, a game's **Save** tab has two actions:
+**Save Guardian** keeps past versions of every game's save by itself, each time you play: the last ten
+and one for each of the last fourteen days. A game's **Save** tab lists them, to download one or put
+it back. The copies live on the console, so changing the size of its Dev storage erases them too:
+the **Library** says when there is progress you have not downloaded, **Download all saves** puts
+everything in one `Jadyx-saves.zip`, and **Load a backup** puts it back in every installed game.
+
+In the portal's **Library**, a game's **Save** tab also has two actions:
 - **Download save** gives a `.zip` of the game's save for the current Jadyx user.
 - **Load save** takes a `.zip`, `.7z` or `.rar` and installs it as the game's save. It replaces the
   whole save; the previous one is moved to `mods/save-backups` in the app's data, never deleted.

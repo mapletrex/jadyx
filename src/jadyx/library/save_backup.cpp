@@ -22,6 +22,8 @@
 #include "common/logging.h"
 #include "common/settings.h"
 #include "core/hle/service/acc/profile_manager.h"
+#include "jadyx/library/save_zip.h"
+#include "jadyx/storage/storage_location.h"
 #include "jadyx/storage/storage_path.h"
 
 namespace Jadyx::SaveBackup {
@@ -284,6 +286,88 @@ std::vector<std::uint64_t> LocalSaves() {
     return result;
 }
 
+/// The game that is running: its save is only read once it has ended.
+std::atomic<std::uint64_t> playing{};
+/// One use of the versions at a time, whoever asks.
+std::mutex vault_mutex;
+
+std::int64_t UnixNow() {
+    return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+std::filesystem::path VaultRoot() {
+    return Common::FS::GetEdenPath(Common::FS::EdenPath::EdenDir) / "save-guardian";
+}
+
+/// Paths in the form without a length limit: a replay's name inside a version's folder can be long.
+SaveVault OpenVault() {
+    std::vector<std::filesystem::path> roots{Common::FS::HostPath(VaultRoot(), true)};
+    if (DeveloperStorageAvailable())
+        roots.push_back(Common::FS::HostPath(DeveloperFiles() / L"Jadyx" / L"saves", true));
+    const auto user = CurrentUser();
+    return SaveVault{std::move(roots), user ? user->RawString() : std::string{}};
+}
+
+std::string KeepVersionLocked(SaveVault& vault, std::uint64_t application) {
+    const auto local = GameSavePath(application);
+    if (local.empty()) return "profile";
+    bool added = false;
+    const auto error = vault.Keep(application, Common::FS::HostPath(local, true), UnixNow(), &added);
+    if (added) LOG_INFO(Frontend, "Save Guardian {:016X}: a new version kept", application);
+    else if (!error.empty() && error != "no_save")
+        LOG_WARNING(Frontend, "Save Guardian {:016X}: not kept: {}", application, error);
+    return error;
+}
+
+void KeepVersion(std::uint64_t application) {
+    std::lock_guard lock{vault_mutex};
+    try {
+        auto vault = OpenVault();
+        (void)KeepVersionLocked(vault, application);
+    } catch (const std::exception& e) {
+        LOG_WARNING(Frontend, "Save Guardian {:016X}: not kept: {}", application, e.what());
+    }
+}
+
+/// The version of `id` becomes the save. The save it replaces is only let go of once it is a
+/// version itself.
+std::string PutBackLocked(const SaveVault& vault, std::uint64_t application, const std::string& id, bool kept) {
+    std::string zip, log;
+    if (const auto error = vault.Read(application, id, zip); !error.empty()) return error;
+    const auto target = GameSavePath(application);
+    if (target.empty()) return "profile";
+    // One that could not be made a version goes where an import leaves it, and stays there.
+    const auto replaced = Common::FS::HostPath(
+        kept ? VaultRoot() / "replaced"
+             : Common::FS::GetEdenPath(Common::FS::EdenPath::EdenDir) / "mods" / "save-backups", true);
+    const auto error = RestoreSaveZip(zip, application, Common::FS::HostPath(target, true), replaced, &log);
+    if (!error.empty()) {
+        LOG_WARNING(Frontend, "Save Guardian {:016X}: version {} not restored: {} ({})", application, id, error, log);
+        return error;
+    }
+    LOG_INFO(Frontend, "Save Guardian {:016X}: version {} restored: {}", application, id, log);
+    std::error_code ec;
+    if (kept) std::filesystem::remove_all(replaced, ec);
+    return {};
+}
+
+/// After the app was installed again: the last version D: has of a game with no save here.
+bool RestoreFromBefore(std::uint64_t application) {
+    std::lock_guard lock{vault_mutex};
+    try {
+        const auto local = GameSavePath(application);
+        if (local.empty() || HasFiles(local)) return false;
+        const auto vault = OpenVault();
+        // Versions of this install mean the save was deleted here, or another user's.
+        if (vault.KnownHere(application)) return false;
+        for (const auto& version : vault.List(application))
+            if (PutBackLocked(vault, application, version.id, true).empty()) return true;
+    } catch (const std::exception& e) {
+        LOG_WARNING(Frontend, "Save Guardian {:016X}: nothing restored: {}", application, e.what());
+    }
+    return false;
+}
+
 std::mutex catch_up_mutex;
 std::jthread catch_up;
 std::atomic<bool> catch_up_again{};
@@ -301,14 +385,64 @@ bool DriveReady() {
     }
 }
 
+void BackupToDrive(std::uint64_t application) {
+    if (Selected().empty()) return;
+    std::lock_guard lock{drive_mutex};
+    try {
+        EnsureMta();
+        BackupLocked(application);
+    } catch (const winrt::hresult_error& e) {
+        LOG_WARNING(Frontend, "Save backup {:016X}: not copied: {}", application, winrt::to_string(e.message()));
+    } catch (const std::exception& e) {
+        LOG_WARNING(Frontend, "Save backup {:016X}: not copied: {}", application, e.what());
+    }
+}
+
+bool RestoreFromDrive(std::uint64_t application) {
+    if (Selected().empty()) return false;
+    std::lock_guard lock{drive_mutex};
+    try {
+        EnsureMta();
+        const auto local = GameSavePath(application);
+        if (local.empty() || HasFiles(local)) return false;
+        // No save here: unless the copy is restored below, what the game makes is a new save.
+        ForgetSynced(application);
+        const StorageFolder copies = OpenCopies(false);
+        const StorageFolder copy = copies ? FindCopy(copies, application) : nullptr;
+        if (!copy) return false;
+        // Copied beside the target and moved in once complete: a failed copy leaves no half save.
+        auto restoring = local;
+        restoring += L".restore";
+        std::filesystem::remove_all(restoring);
+        CopyFromDrive(copy, restoring);
+        std::filesystem::remove_all(local);
+        std::filesystem::create_directories(local.parent_path());
+        std::filesystem::rename(restoring, local);
+        // Copying gave the files new write times: the copy is marked as this save, so the next
+        // backup does not copy it straight back.
+        if (const auto fingerprint = LocalFingerprint(local)) {
+            WriteMarker(copy, *fingerprint);
+            WriteSynced(application, *fingerprint);
+        }
+        LOG_INFO(Frontend, "Save backup {:016X}: restored from the drive", application);
+        return true;
+    } catch (const winrt::hresult_error& e) {
+        LOG_WARNING(Frontend, "Save backup {:016X}: not restored: {}", application, winrt::to_string(e.message()));
+    } catch (const std::exception& e) {
+        LOG_WARNING(Frontend, "Save backup {:016X}: not restored: {}", application, e.what());
+    }
+    return false;
+}
+
 void RunCatchUp(std::stop_token stop) {
     EnsureMta();
     for (;;) {
-        if (DriveReady()) {
-            for (const std::uint64_t application : LocalSaves()) {
-                if (stop.stop_requested()) break;
-                Backup(application);
-            }
+        const bool drive = !Selected().empty() && DriveReady();
+        for (const std::uint64_t application : LocalSaves()) {
+            if (stop.stop_requested()) break;
+            if (application == playing.load()) continue;
+            KeepVersion(application);
+            if (drive) BackupToDrive(application);
         }
         // Under the lock StartCatchUp takes: a request that arrives now is never lost.
         std::lock_guard lock{catch_up_mutex};
@@ -398,56 +532,23 @@ void AdoptIfItHasSaves(const std::string& token) {
 }
 
 bool Restore(std::uint64_t application) {
-    if (application == 0 || Selected().empty()) return false;
-    std::lock_guard lock{drive_mutex};
-    try {
-        EnsureMta();
-        const auto local = GameSavePath(application);
-        if (local.empty() || HasFiles(local)) return false;
-        // No save here: unless the copy is restored below, what the game makes is a new save.
-        ForgetSynced(application);
-        const StorageFolder copies = OpenCopies(false);
-        const StorageFolder copy = copies ? FindCopy(copies, application) : nullptr;
-        if (!copy) return false;
-        // Copied beside the target and moved in once complete: a failed copy leaves no half save.
-        auto restoring = local;
-        restoring += L".restore";
-        std::filesystem::remove_all(restoring);
-        CopyFromDrive(copy, restoring);
-        std::filesystem::remove_all(local);
-        std::filesystem::create_directories(local.parent_path());
-        std::filesystem::rename(restoring, local);
-        // Copying gave the files new write times: the copy is marked as this save, so the next
-        // backup does not copy it straight back.
-        if (const auto fingerprint = LocalFingerprint(local)) {
-            WriteMarker(copy, *fingerprint);
-            WriteSynced(application, *fingerprint);
-        }
-        LOG_INFO(Frontend, "Save backup {:016X}: restored from the drive", application);
+    if (application == 0) return false;
+    playing = application;
+    if (RestoreFromDrive(application) || RestoreFromBefore(application)) {
+        KeepVersion(application); // From here on this install knows the game.
         return true;
-    } catch (const winrt::hresult_error& e) {
-        LOG_WARNING(Frontend, "Save backup {:016X}: not restored: {}", application, winrt::to_string(e.message()));
-    } catch (const std::exception& e) {
-        LOG_WARNING(Frontend, "Save backup {:016X}: not restored: {}", application, e.what());
     }
     return false;
 }
 
 void Backup(std::uint64_t application) {
-    if (application == 0 || Selected().empty()) return;
-    std::lock_guard lock{drive_mutex};
-    try {
-        EnsureMta();
-        BackupLocked(application);
-    } catch (const winrt::hresult_error& e) {
-        LOG_WARNING(Frontend, "Save backup {:016X}: not copied: {}", application, winrt::to_string(e.message()));
-    } catch (const std::exception& e) {
-        LOG_WARNING(Frontend, "Save backup {:016X}: not copied: {}", application, e.what());
-    }
+    if (application == 0) return;
+    playing = 0;
+    KeepVersion(application);
+    BackupToDrive(application);
 }
 
 void StartCatchUp() {
-    if (Selected().empty()) return;
     std::lock_guard lock{catch_up_mutex};
     if (catch_up_running.load()) {
         catch_up_again = true; // the running pass goes over the saves once more
@@ -470,6 +571,49 @@ void StopCatchUp() {
         worker.request_stop();
         worker.join();
     }
+}
+
+std::vector<SaveVault::Version> Versions(std::uint64_t application) {
+    std::lock_guard lock{vault_mutex};
+    return OpenVault().List(application);
+}
+
+std::string ReadVersion(std::uint64_t application, const std::string& id, std::string& zip) {
+    std::lock_guard lock{vault_mutex};
+    return OpenVault().Read(application, id, zip);
+}
+
+std::string RestoreVersion(std::uint64_t application, const std::string& id) {
+    {
+        std::lock_guard lock{vault_mutex};
+        auto vault = OpenVault();
+        const auto kept = KeepVersionLocked(vault, application);
+        const auto error = PutBackLocked(vault, application, id, kept.empty());
+        if (!error.empty()) return error;
+    }
+    Backup(application); // What is played now is the newest version, and the drive's copy.
+    return {};
+}
+
+SaveVault::Status GuardianStatus() {
+    std::lock_guard lock{vault_mutex};
+    return OpenVault().GetStatus();
+}
+
+std::string DownloadAll(std::string& zip, std::vector<std::pair<std::uint64_t, std::string>>& versions,
+                        std::vector<std::uint64_t>& skipped) {
+    for (const auto application : LocalSaves())
+        if (application != playing.load()) KeepVersion(application);
+    std::lock_guard lock{vault_mutex};
+    const auto error = BundleSaves(OpenVault(), versions, zip, skipped);
+    if (!error.empty() || !skipped.empty())
+        LOG_WARNING(Frontend, "Save Guardian: download of every save: {} in it, {} left out {}", versions.size(), skipped.size(), error);
+    return error;
+}
+
+void NoteDownloaded(const std::vector<std::pair<std::uint64_t, std::string>>& versions) {
+    std::lock_guard lock{vault_mutex};
+    OpenVault().NoteDownloaded(versions, UnixNow());
 }
 
 } // namespace Jadyx::SaveBackup

@@ -153,7 +153,8 @@ void LibrarySession::StartStorageJob(StorageJob next, const PortalStatus& state)
     storage_job=next;
     import_progress.completed=0; import_progress.total=0;
     portal_library.Progress(0, 0);
-    if (storage_job == StorageJob::PortalRemoval && !state.removal.destination.empty()) notice = Tr(T::ContentMoving);
+    if (storage_job == StorageJob::PortalRemoval && state.removal.destination == "save") notice.clear(); // a moment
+    else if (storage_job == StorageJob::PortalRemoval && !state.removal.destination.empty()) notice = Tr(T::ContentMoving);
     else if (storage_job == StorageJob::Removal || storage_job == StorageJob::PortalRemoval) notice = Tr(T::GameRemoving);
     metadata_worker.request_stop();
     // An update/DLC from the portal goes through the content manager's import.
@@ -257,7 +258,8 @@ void LibrarySession::PollImport() {
                     const auto asked = network_portal.Status().removal;
                     const bool content = storage_job == StorageJob::PortalRemoval && !asked.content.empty();
                     const bool move = content && !asked.destination.empty();
-                    after_scan = Tr(!error.empty() ? (move ? T::ContentMoveFailed :
+                    if (move && asked.destination == "save") after_scan = Tr(error.empty() ? T::ImportDone : T::ImportFailedKept);
+                    else after_scan = Tr(!error.empty() ? (move ? T::ContentMoveFailed :
                                                       error == "external" ? T::GameRemoveExternal : T::GameRemoveFailed) :
                                     move ? T::ContentMoved : content ? T::ContentRemoved :
                                     storage_job == StorageJob::Removal && removed_copy ? T::GameCopyRemoved : T::GameRemoved);

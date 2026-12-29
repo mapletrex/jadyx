@@ -14,14 +14,10 @@
 #include <stop_token>
 #include <string>
 #include <vector>
+#include "jadyx/library/save_zip.h"
 #include "jadyx/mods/mod_archive.h"
 
 namespace Jadyx {
-
-/// At most this many files and this many bytes in a save, both ways.
-inline constexpr std::size_t SaveMaxFiles = 8192;
-inline constexpr std::uint64_t SaveMaxImportBytes = 1ull << 30;
-inline constexpr std::uint64_t SaveMaxExportBytes = 512ull << 20;
 
 /// The files an uploaded archive puts in the save, or why it cannot.
 struct SavePlan {
@@ -40,9 +36,6 @@ struct SavePlan {
 /// when it shares nothing with the current one.
 SavePlan PlanSaveImport(const std::vector<Mods::ArchiveItem>& items, std::uint64_t application,
                         const std::vector<std::string>& existing = {});
-
-/// Zips `folder`'s contents (stored, no compression) into `zip`. Returns an error word.
-std::string ExportSaveFolder(const std::filesystem::path& folder, std::string& zip);
 
 /// Replaces `target` with the save in `archive`; the previous one is moved under `backups`.
 /// Returns an error word, with ":detail" when there is one; `target` is unchanged on failure.

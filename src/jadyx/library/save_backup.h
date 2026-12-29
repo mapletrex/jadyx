@@ -10,6 +10,9 @@
 //   (the app may have closed before it could copy);
 // - before a game starts, a copy comes back when the game has no save here (after a reinstall).
 // A save here always wins over its copy: a copy only replaces a missing or empty one.
+// Save Guardian (save_vault.h) does the same without a drive, always on: past versions of every
+// save, in the app's storage and on D: when it is there. A game with no save and no version made by
+// this install gets back the last one D: has, from before the app was installed again.
 // Restore, Backup and AdoptIfItHasSaves block on WinRT: never from the UI thread. Targets,
 // Selected, Select and the catch-up's start and stop are fine there.
 
@@ -20,6 +23,7 @@
 #include <string_view>
 #include <vector>
 #include "jadyx/library/save_fingerprint.h"
+#include "jadyx/library/save_vault.h"
 
 namespace Jadyx::SaveBackup {
 
@@ -49,14 +53,27 @@ void AdoptIfItHasSaves(const std::string& token);
 /// What the save of `application` holds now; none without one. Works with the backup off.
 std::optional<Fingerprint> SaveFingerprint(std::uint64_t application);
 
-/// Before a game starts: when the game has no save here and the drive has a copy, the copy
-/// comes back. True when it did.
+/// Before a game starts: when the game has no save here and the drive (or D:) has a copy, the copy
+/// comes back. True when it did. Until its Backup the game's save is left to the game.
 bool Restore(std::uint64_t application);
-/// After a game ends (or its save was replaced): copies its save to the drive when it changed.
+/// After a game ends (or its save was replaced): keeps its save as a version and copies it to the
+/// drive when it changed.
 void Backup(std::uint64_t application);
-/// In the background: copies every save of the current user that differs from its copy.
+/// In the background: the same for every save of the current user.
 void StartCatchUp();
 /// Waits for the background copy (app exit).
 void StopCatchUp();
+
+/// Save Guardian for the portal. Error words, empty on success.
+std::vector<SaveVault::Version> Versions(std::uint64_t application);
+std::string ReadVersion(std::uint64_t application, const std::string& id, std::string& zip);
+/// Puts a version back as the game's save; the one there becomes a version first.
+std::string RestoreVersion(std::uint64_t application, const std::string& id);
+SaveVault::Status GuardianStatus();
+/// Every game's save in one .zip (BundleSaves), up to date.
+std::string DownloadAll(std::string& zip, std::vector<std::pair<std::uint64_t, std::string>>& versions,
+                        std::vector<std::uint64_t>& skipped);
+/// Once the browser has it all.
+void NoteDownloaded(const std::vector<std::pair<std::uint64_t, std::string>>& versions);
 
 } // namespace Jadyx::SaveBackup

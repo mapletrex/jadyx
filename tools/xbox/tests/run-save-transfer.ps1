@@ -15,7 +15,7 @@ try {
         if (!(Test-Path -LiteralPath $saveDependency)) { throw "Missing cached dependency: $saveDependency" }
     }
     $saveCommands = @('@echo off', ('call "' + $saveVs + '\VC\Auxiliary\Build\vcvarsall.bat" x64'), 'if not %errorlevel%==0 exit /b 1')
-    $saveCommands += ('cl /nologo /O2 /MD /std:c++20 /EHsc /utf-8 /W3 /DNOMINMAX /DLIBARCHIVE_STATIC /I src /I tools/xbox/tests /I "' + $saveArchive + '" tools/xbox/tests/save-transfer.cpp src/jadyx/library/save_transfer.cpp src/jadyx/mods/mod_archive.cpp src/jadyx/mods/mod_layout.cpp /Fo:build-uwp/test-results/save-transfer/ /Fe:build-uwp/test-results/save-transfer/save-transfer.exe /link ' + ($saveLibraries -join ' ') + ' bcrypt.lib advapi32.lib')
+    $saveCommands += ('cl /nologo /O2 /MD /std:c++20 /EHsc /utf-8 /W3 /DNOMINMAX /DLIBARCHIVE_STATIC /I src /I tools/xbox/tests /I "' + $saveArchive + '" tools/xbox/tests/save-transfer.cpp src/jadyx/library/save_transfer.cpp src/jadyx/library/save_vault.cpp src/jadyx/library/save_zip.cpp src/jadyx/mods/mod_archive.cpp src/jadyx/mods/mod_layout.cpp /Fo:build-uwp/test-results/save-transfer/ /Fe:build-uwp/test-results/save-transfer/save-transfer.exe /link ' + ($saveLibraries -join ' ') + ' bcrypt.lib advapi32.lib')
     $saveCommands += 'if not %errorlevel%==0 exit /b 1'
     $saveCommands += 'build-uwp\test-results\save-transfer\save-transfer.exe'
     $saveCommands += 'if not %errorlevel%==0 exit /b 1'

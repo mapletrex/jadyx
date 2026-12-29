@@ -46,8 +46,8 @@ public:
     /// `progress` also hears the bytes copied. Returns a portal error word.
     std::string Install(const std::filesystem::path& package, const std::string& tag, bool developer,
                         std::stop_token stop, const Content::Progress& progress = {});
-    /// Carries out a deletion or an update/DLC move asked from the portal; a move reports its
-    /// copy like an install. Returns a portal error word.
+    /// Carries out a deletion, an update/DLC move or a save version's return asked from the portal; a
+    /// move reports its copy like an install. Returns a portal error word.
     std::string Remove(const PortalRemoval& removal, std::stop_token stop = {},
                        const Content::Progress& progress = {});
 
@@ -60,6 +60,7 @@ private:
         bool operator==(const Game&) const = default;
     };
     std::optional<Game> Find(std::uint64_t application) const;
+    static void DiscardSessions(const Game& game);
     std::optional<std::string> Cover(std::uint64_t application);
 
     std::filesystem::path root;
