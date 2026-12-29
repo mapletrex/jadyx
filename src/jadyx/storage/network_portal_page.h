@@ -310,7 +310,7 @@ const words=pt?{
  receiving:'Recebendo',paused:'Pausado. Selecione o mesmo arquivo para continuar.',ready:'Aguardando validação',validating:'Validando arquivo',publishing:'Adicionando à biblioteca',complete:'Instalado na biblioteca',
  busy:'Aguarde o fim da operação no Jadyx.',exists:'Esse nome já existe. Altere o nome de destino e tente de novo.',space:'Não há espaço suficiente.',
  file:'Nome ou arquivo inválido. Selecione um NSP, NSZ, XCI, XCZ, NCA ou NRO.',base:'Somente jogos base são aceitos; não atualizações, DLC nem pacotes mistos.',
- damaged:'O arquivo NSZ está danificado e não foi enviado por completo.',unpacking:'Descompactando até onde parou',
+ damaged:'O arquivo NSZ está danificado e não foi enviado por completo.',unpacking:'Descompactando até onde parou',preparing:'O Xbox está descompactando o jogo',
  nsp:'A estrutura do arquivo é inválida.',solid:'NSZ/XCZ com compressão sólida não é compatível. Use um com compressão em blocos.',incomplete:'O arquivo está incompleto.',keys:'Não foi possível ler os metadados. Verifique as chaves do seu console e o arquivo.',
  disk:'Não foi possível gravar ou publicar o arquivo.',interrupted:'Transferência interrompida. Você pode retomar a partir do progresso confirmado.',
  partial:'Há uma transferência pendente. Retome ou apague.',recovery:'Não foi possível recuperar o arquivo parcial. Apague-o antes de iniciar outro.',unavailable:'A importação não está disponível no momento.',destination:'O armazenamento dev (D:) não está disponível. Escolha o armazenamento interno.',
@@ -326,7 +326,7 @@ const words=pt?{
  receiving:'Recibiendo',paused:'En pausa. Selecciona el mismo archivo para continuar.',ready:'Esperando a validar',validating:'Validando archivo',publishing:'Añadiendo a la biblioteca',complete:'Instalado en la biblioteca',
  busy:'Espera a que termine la operación en Jadyx.',exists:'Ese nombre ya existe. Cambia el nombre de destino y vuelve a intentarlo.',space:'No hay espacio suficiente.',
  file:'Nombre o archivo no válido. Selecciona un NSP, NSZ, XCI, XCZ, NCA o NRO.',base:'Solo se admiten juegos base; no actualizaciones, DLC ni paquetes mezclados.',
- damaged:'El archivo NSZ está dañado y no se ha enviado completo.',unpacking:'Descomprimiendo hasta donde se quedó',
+ damaged:'El archivo NSZ está dañado y no se ha enviado completo.',unpacking:'Descomprimiendo hasta donde se quedó',preparing:'La Xbox está descomprimiendo el juego',
  nsp:'La estructura del archivo no es válida.',solid:'Los NSZ/XCZ con compresión sólida no son compatibles. Usa uno comprimido por bloques.',incomplete:'El archivo está incompleto.',keys:'No se pueden leer sus metadatos. Revisa las claves de tu consola y el archivo.',
  disk:'No se pudo escribir o publicar el archivo.',interrupted:'Transferencia interrumpida. Puedes reanudar desde el progreso confirmado.',
  partial:'Hay una transferencia pendiente. Reanúdala o elimínala.',recovery:'No se pudo recuperar el parcial. Elimínalo antes de iniciar otro.',unavailable:'La importación no está disponible en este momento.',destination:'El almacenamiento dev (D:) no está disponible. Elige el almacenamiento interno.',
@@ -337,7 +337,7 @@ const words=pt?{
  ready:'Waiting for validation',validating:'Validating file',publishing:'Adding to library',complete:'Installed in your library',busy:'Wait for the operation in Jadyx to finish.',
  exists:'This destination already exists. Change its name and try again.',space:'Not enough free space.',file:'Invalid filename or file. Choose an NSP, NSZ, XCI, XCZ, NCA or NRO file.',
  base:'Base games only; updates, DLC and mixed packages are not supported.',nsp:'Invalid file structure.',solid:'Solid-compressed NSZ/XCZ is not supported. Use a block-compressed one.',incomplete:'The file is incomplete.',
- damaged:'This NSZ is damaged and was not sent completely.',unpacking:'Unpacking up to where it stopped',
+ damaged:'This NSZ is damaged and was not sent completely.',unpacking:'Unpacking up to where it stopped',preparing:'The Xbox is unpacking the game',
  keys:'Cannot read its metadata. Check your console keys and the file.',disk:'Could not write or publish this file.',
  interrupted:'Transfer interrupted. You can resume from confirmed progress.',partial:'An upload is pending. Resume or discard it.',
  recovery:'Cannot recover the partial file. Discard it before starting another.',unavailable:'Import is currently unavailable.',destination:'Dev storage (D:) is not available. Choose internal storage.',
@@ -365,6 +365,11 @@ choose(tabs,'tab-games');
 for(const kind of ['keys','firmware','logs'])$('cat-'+kind).addEventListener('click',()=>{systemPane=kind;render();});
 const selectedChunk=Number(new URLSearchParams(location.search).get('chunk'));
 const chunk=(selectedChunk===4||selectedChunk===16||selectedChunk===64?selectedChunk:16)*1048576;
+// Games and updates/DLC go in several blocks at once (?lanes=1 to 5), so that nothing waits while one
+// is read here or written there. The console takes them up to `ahead` bytes past the first missing one.
+const selectedLanes=Number(new URLSearchParams(location.search).get('lanes'));
+const lanes=selectedLanes>=1&&selectedLanes<=5?Math.floor(selectedLanes):4,part=selectedChunk?Math.min(chunk,16777216):8388608,ahead=67108864;
+const requests=new Set();
 let session='',timer,state={},running=false,stopped=false,currentXHR=null,currentId='',rates=[],pane='library',contentRunning=false,where='internal';
 let systemPane='keys',systemRunning=false,systemReviewId='',saveDownloading=false;
 const delay=ms=>new Promise(r=>setTimeout(r,ms)),mib=n=>(n/1048576).toFixed(1),reason=e=>words[e.message]||words.interrupted;
@@ -381,7 +386,11 @@ function formatDuration(value){
 }
 function headers(extra={}){return {Authorization:'Bearer '+session,'Tus-Resumable':'1.0.0',...extra};}
 async function api(path,options={}){
- const response=await fetch(path,{...options,headers:headers(options.headers||{})});
+ // The status and an upload's offset are small: one that takes this long went out on a dead connection.
+ const cut=(path==='/api/v1/status'||options.method==='HEAD')&&typeof AbortController!=='undefined'?new AbortController():null;
+ const timer=cut&&setTimeout(()=>cut.abort(),6000);let response;
+ try{response=await fetch(path,{...options,headers:headers(options.headers||{}),...(cut?{signal:cut.signal}:{})});}
+ catch(error){throw cut?.signal.aborted?Error('interrupted'):error;}finally{if(timer)clearTimeout(timer);}
  if(response.status===401){throw Error('lost');}
  if(!response.ok){let error='interrupted';try{error=(await response.json()).error||error;}catch{}throw Error(error);}
  return response;
@@ -434,7 +443,7 @@ function newerPage(){
   if(!running&&!contentRunning&&!systemRunning)sessionStorage.setItem('jadyx-session',session);}catch{return false;}
  reloading=true;clearInterval(timer);location.reload();return true;
 }
-async function refresh(){const response=await api('/api/v1/status');state=await response.json();if(newerPage())return state;render();followLibrary();return state;}
+async function refresh(){const response=await api('/api/v1/status');state=await response.json();through=performance.now();if(newerPage())return state;render();followLibrary();return state;}
 async function connected(token){
  session=token;$('code').value='';$('pair').hidden=true;$('connection').textContent=words.ok;
  await refresh();if(reloading)return;clearInterval(timer);let polling=false;
@@ -506,15 +515,18 @@ const base64=s=>btoa(String.fromCharCode(...new TextEncoder().encode(s)));
 // A browser (Safari above all) can leave a block waiting without ever failing it. One with
 // nothing sent or answered for this long is given up; the caller resumes from the console's offset.
 const stallLimit=20000;
+// Sooner when something else does get through (another block, the status): this one is dead, not the
+// network. Twice as long after each time, as a very slow network looks the same for a while.
+const deadLimit=5000;let through=0,patience=deadLimit,arrived=0;
 // On iOS and macOS, WebKit never finishes a request whose body is a slice of a file on disk: the
 // console confirms the block and the page waits forever. A copy in memory (one block at a time, and
 // as a Blob: a bare ArrayBuffer can hang the same way) is answered as it should be.
-async function patch(url,offset,slice){const blob=new Blob([await slice.arrayBuffer()]);if(stopped)throw Error('paused');return new Promise((resolve,reject)=>{
- const xhr=new XMLHttpRequest();currentXHR=xhr;xhr.open('PATCH',url);
- let alive=performance.now(),stalled=false;if(xhr.upload)xhr.upload.onprogress=()=>{alive=performance.now();};
- const watch=setInterval(()=>{if(performance.now()-alive>=stallLimit){stalled=true;xhr.abort();}},2000),end=()=>{clearInterval(watch);currentXHR=null;};
+async function patch(url,offset,slice,progress){const blob=new Blob([await slice.arrayBuffer()]);if(stopped)throw Error('paused');return new Promise((resolve,reject)=>{
+ const xhr=new XMLHttpRequest();currentXHR=xhr;requests.add(xhr);xhr.open('PATCH',url);
+ let alive=performance.now(),stalled=false,whole=false;if(xhr.upload)xhr.upload.onprogress=e=>{through=alive=performance.now();whole=e?.loaded>=blob.size;if(progress)progress(e?.loaded||0);};
+ const watch=setInterval(()=>{const quiet=performance.now()-alive;if(quiet>=stallLimit||quiet>=(whole?2*patience:patience)&&through-alive>=deadLimit/2){stalled=true;patience=Math.min(stallLimit,2*patience);xhr.abort();}},2000),end=()=>{clearInterval(watch);currentXHR=null;requests.delete(xhr);};
  for(const [key,value]of Object.entries(headers({'Content-Type':'application/offset+octet-stream','Upload-Offset':String(offset)})))xhr.setRequestHeader(key,value);
- xhr.onload=()=>{end();if(xhr.status===204)resolve(Number(xhr.getResponseHeader('Upload-Offset')));else{let error='interrupted';try{error=JSON.parse(xhr.responseText).error||error;}catch{}reject(Error(xhr.status===401?'lost':error));}};
+ xhr.onload=()=>{end();if(xhr.status===204&&++arrived%64===0)patience=deadLimit;if(xhr.status===204)resolve(Number(xhr.getResponseHeader('Upload-Offset')));else{let error='interrupted';try{error=JSON.parse(xhr.responseText).error||error;}catch{}reject(Error(xhr.status===401?'lost':error));}};
  xhr.onerror=()=>{end();reject(Error('interrupted'));};xhr.onabort=()=>{end();reject(Error(stalled?'interrupted':'paused'));};xhr.send(blob);
 });}
 // Solid NSZ -> block NSZ. The console reads only the block kind: a solid one is a single zstd stream
@@ -730,12 +742,16 @@ return {open:openNsz,pieces:nszPieces};
 // The file to send for `file`: itself, or a File-like that makes the block NSZ of a solid one. The
 // same object for the same file, so that going on after a pause does not start over.
 let unpacking=null;
-async function sendable(file){
+async function sendable(file,s,copies){
  if(!/\.nsz$/i.test(file.name))return file;
  if(unpacking?.source===file)return unpacking;
  unpacking=null;let layout;
  try{layout=await solidNsz.open(file);}catch{return file;} // The console says what is wrong with it.
  if(!layout.solid)return file;
+ // The console unpacks it by itself, much faster, and less is sent. It needs room for both files.
+ const pending=!!s?.id&&s.phase!=='complete',developer=(pending?s.destination:where)==='developer';
+ if(s?.unpacks&&(pending?(s.source_length||s.length)===file.size:
+  (developer?s.developer_free_bytes:s.free_bytes)>file.size+copies*layout.size+268435456))return file;
  let told=0;
  return unpacking=solidNsz.pieces(file,layout,(at,to)=>{ // Resumed in the middle: it has to be unpacked up to there.
   if(performance.now()-told>500){told=performance.now();$('message').textContent=words.unpacking+': '+Math.floor(100*at/to)+' %';}},32*1048576,
@@ -745,12 +761,54 @@ async function sendable(file){
 // route, the extra metadata (an update/DLC names its kind and game) and where speed is shown.
 const gameTarget={key:'transfer',base:'/api/v1/uploads',tag:'',get metadata(){return {destination:where};},rate:'rate',eta:'eta'};
 for(const id of ['internal','developer'])$('where-'+id).addEventListener('click',()=>{if(!running){where=id;render();}});
+// Sends [offset, end) in blocks over several connections. One that fails is sent again by its own
+// connection; when that does not help, all start over from what the console has written.
+async function sendParallel(file,url,offset,confirmed,target){
+ const again=['interrupted','offset','busy'],flying=new Map();
+ let samples=[],shown=0,best=offset,lost=0,next,done,failure;
+ const show=()=>{
+  const now=performance.now();if(now-shown<500)return;shown=now;
+  let sent=done;for(const n of flying.values())sent+=n;samples.push([now,sent]);
+  while(samples.length>2&&now-samples[1][0]>8000)samples.shift();
+  const [then,before]=samples[0],speed=(sent-before)*1000/(now-then);if(!(speed>0&&speed<Infinity))return;
+  $(target.rate).textContent=words.speed+': '+mib(speed)+' MiB/s';$(target.eta).textContent=words.eta+': '+formatDuration((file.size-offset-sent)/speed);
+ };
+ const lane=async()=>{
+  while(!failure&&!stopped&&next<file.size){
+   const at=next,to=Math.min(file.size,at+part);
+   if(flying.size&&to-Math.min(...flying.keys())>ahead){await delay(50);continue;}
+   next=to;flying.set(at,0);
+   for(let tries=0;;){
+    try{await patch(url,at,file.slice(at,to),n=>{flying.set(at,Math.min(n,to-at));show();});break;}
+    catch(error){
+     if(failure||stopped||!again.includes(error.message)||tries++>=3){failure??=error;return;}
+     flying.set(at,0);await delay(250*2**tries);
+     try{if(await confirmed()>=to)break;}catch(e){if(!again.includes(e.message)){failure??=e;return;}}
+    }
+   }
+   flying.delete(at);done+=to-at;show();
+  }
+ };
+ for(;;){
+  next=offset;done=0;failure=null;flying.clear();samples=[];
+  await Promise.all(Array.from({length:Math.min(lanes,Math.ceil((file.size-offset)/part))},lane));
+  if(stopped)throw Error('paused');
+  if(failure&&!again.includes(failure.message))throw failure;
+  // What is written, not only received: a console that was suspended forgets what was in memory.
+  for(let tries=0;;)try{if(failure)await delay(500*2**Math.min(tries+lost,3));if(stopped)throw Error('paused');offset=await confirmed();break;}
+  catch(error){if(!again.includes(error.message)||tries++>=5)throw error;failure??=error;}
+  if(!Number.isSafeInteger(offset)||offset<0||offset>file.size)throw Error('offset');
+  if(offset===file.size)return;
+  if(offset>best){best=offset;lost=0;}else if(++lost>5)throw failure||Error('interrupted');
+ }
+}
 async function sendFile(file,name,target=gameTarget){
- file=await sendable(file);
+ if(/\.nsz$/i.test(file.name))await refresh();
+ file=await sendable(file,state[target.key],target===gameTarget?1:2);
  const signature=await fingerprint(file);if(stopped)throw Error('paused');
  await refresh();let s=state[target.key];
  if(s.id&&s.phase!=='complete'){
- if(s.fingerprint!==signature||s.length!==file.size||(s.tag||'')!==target.tag)throw Error('same');
+ if(s.fingerprint!==signature||(s.source_length||s.length)!==file.size||(s.tag||'')!==target.tag)throw Error('same');
  currentId=s.id;
  if(s.name!==name)await api(target.base+'/'+currentId+'/rename',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name})});
  }else{
@@ -759,7 +817,10 @@ async function sendFile(file,name,target=gameTarget){
  currentId=created.headers.get('Location').split('/').pop();
  }
  const url=target.base+'/'+currentId;
- let offset=Number((await api(url,{method:'HEAD'})).headers.get('Upload-Offset')),attempts=0;
+ const confirmed=async()=>{let answer;try{answer=await api(url,{method:'HEAD'});}catch(error){throw error instanceof TypeError?Error('interrupted'):error;}
+  return Number(answer.headers.get('Upload-Offset'));};
+ let offset=await confirmed(),attempts=0;
+ if(!file.source&&lanes>1&&file.size-offset>part){await sendParallel(file,url,offset,confirmed,target);offset=file.size;}
  while(offset<file.size){
  if(stopped)throw Error('paused');
  const start=performance.now(),before=offset,blob=file.slice(offset,Math.min(file.size,offset+chunk));
@@ -776,7 +837,9 @@ async function sendFile(file,name,target=gameTarget){
  }
  }
  if(stopped)throw Error('paused');await api(url+'/finish',{method:'POST'});
- for(;;){await delay(500);await refresh();s=state[target.key];if(s.phase==='complete'){unpacking=null;return;}if(s.error)throw Error(s.error);if(stopped||s.phase==='paused')throw Error('paused');}
+ for(let told=false;;){await delay(500);await refresh();s=state[target.key];
+ if(s.unpack_total){told=true;$('message').textContent=words.preparing+': '+percent(s.unpacked,s.unpack_total);}else if(told){told=false;$('message').textContent='';}
+ if(s.phase==='complete'){unpacking=null;return;}if(s.error)throw Error(s.error);if(stopped||s.phase==='paused')throw Error('paused');}
 }
 $('files').addEventListener('change',()=>{if($('files').files.length)$('name').value=$('files').files[0].name;picked('files-picked','files');render();});
 // The file inputs cover their drop zones, so a drop lands on the input itself; this only lights the zone.
@@ -791,7 +854,7 @@ $('send').addEventListener('click',async()=>{
  catch(error){$('message').textContent=reason(error);}finally{running=false;currentXHR=null;for(const id of ['rate','eta','queue'])$(id).textContent='';try{await refresh();}catch{}render();}
 });
 async function control(action,target=gameTarget){
- stopped=true;if(currentXHR)currentXHR.abort();$('message').textContent='';
+ stopped=true;for(const xhr of [...requests])xhr.abort();$('message').textContent='';
  try{await refresh();const id=state[target.key]?.id;if(!id)return;
  for(let retry=0;;retry++)try{await api(target.base+'/'+id+(action==='pause'?'/pause':''),{method:action==='pause'?'POST':'DELETE'});break;}
  catch(error){if(error.message!=='busy'||retry>=15)throw error;await delay(100);}

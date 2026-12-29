@@ -9,8 +9,9 @@ SPDX-License-Identifier: GPL-3.0-or-later
 >
 > - **Faster mod downloads:** GameBanana files come from several of its servers at once, and slow ones are
 >   replaced.
-> - **Uploads from an iPhone** no longer freeze in the Jadyx Portal.
-> - **Any `.nsz`** can be sent with the Portal, solid ones too.
+> - **Faster uploads in the Jadyx Portal:** several blocks travel at once and the network no longer waits for
+>   the console's disk. Uploads from an iPhone no longer freeze.
+> - **Any `.nsz`** can be sent with the Portal; the console itself unpacks solid ones.
 > - **Updates and DLC in `.nsz`/`.xcz`** import instead of failing their check.
 >
 > Test packages come from [Actions → Fork build](../../actions/workflows/fork-build.yml). Please report

@@ -17,7 +17,10 @@ struct UploadSnapshot {
     std::string id, name, fingerprint, phase{"idle"}, error;
     std::string tag; ///< Caller-defined destination (content uploads: "update:<application>").
     std::string destination{"internal"}; ///< Where the game is published: "internal" or "developer" (D:).
-    std::uint64_t length{}, offset{}, received{}, free_bytes{}, developer_free_bytes{};
+    std::uint64_t length{}, offset{}, received{};
+    std::uint64_t source_length{}; ///< Of the file as it was sent, once a solid NSZ was made readable.
+    std::uint64_t free_bytes{}, developer_free_bytes{};
+    std::uint64_t unpacked{}, unpack_total{}; ///< While that is done (solid_nsz.h).
     bool busy{}, available{}, developer_available{};
     UploadPerformance performance;
 };
@@ -29,8 +32,12 @@ using UploadSink = std::function<bool(const char*, std::size_t)>;
 using UploadReader = std::function<bool(const UploadSink&)>;
 using NspValidator = std::function<std::string(const std::filesystem::path&, std::stop_token)>;
 
-/// One bounded sequential upload; the browser queues files. No core/WinRT state is touched.
-/// Two durable checkpoints preserve confirmed offsets across a process restart.
+/// One bounded upload; the browser queues files. No core/WinRT state is touched.
+/// Its blocks may come over several connections at once, up to `Window` ahead of the first missing
+/// byte. Each is received in memory, so the network never waits for the disk, and they are written
+/// in file order: the payload is always a beginning of the file. `offset` is what is written.
+/// Two durable checkpoints, one every `Durable` bytes and whenever the upload rests, preserve the
+/// offset across a process restart; what came after the last one is sent again.
 /// A consumed upload is never published under `games`: its validator installs the payload
 /// elsewhere (update/DLC into internal storage) and the payload is deleted once it succeeds.
 /// A `developer` upload may instead publish a game in Dev Mode's storage on D:; its payload is
@@ -39,6 +46,9 @@ class NspUpload {
 public:
     static constexpr std::uint64_t MaxLength = 1ULL << 40;
     static constexpr std::uint64_t MaxChunk = 64ULL << 20;
+    /// The page keeps to 64 MiB past what was answered; the disk may be up to 48 MiB behind that.
+    static constexpr std::uint64_t Window = 128ULL << 20;
+    static constexpr std::uint64_t Durable = 64ULL << 20;
     explicit NspUpload(std::filesystem::path games, bool system_files = false,
                        std::filesystem::path temporary = {}, bool consume = false, bool developer = false);
     ~NspUpload();

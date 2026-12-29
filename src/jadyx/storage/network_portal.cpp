@@ -22,6 +22,7 @@
 #include <fileapifromapp.h>
 #include <map>
 #include <thread>
+#include <vector>
 #include <tuple>
 #include <cctype>
 #include <format>
@@ -40,7 +41,7 @@ constexpr std::uint64_t SaveUploadLimit = 1ull << 30;
 class PortalStream final : public httplib::Stream {
 public:
     PortalStream(httplib::Stream& source_, const std::atomic<bool>& stopped_) : source{source_}, stopped{stopped_} {}
-    bool is_readable() const override { return !stopped && !read_closed && source.is_readable(); }
+    bool is_readable() const override { return !stopped && !read_closed && (ahead_begin < ahead_end || source.is_readable()); }
     bool wait_readable() const override { return Wait(false); }
     bool wait_writable() const override { return Wait(true); }
     bool is_peer_alive() const override { return !stopped && source.is_peer_alive(); }
@@ -49,7 +50,7 @@ public:
         // readiness syscalls on every unbuffered body read (16 KiB in httplib 0.46).
         const auto until=Clock::now()+std::chrono::seconds{30};
         while (!stopped && !read_closed) {
-            const auto count=source.read(bytes,size);
+            const auto count=Receive(bytes,size);
             if (count >= 0 || source.get_error() != httplib::Error::Timeout) {
                 error_=count>0 ? httplib::Error::Success : source.get_error();
                 return stopped ? -1 : count;
@@ -69,20 +70,44 @@ public:
     time_t duration() const override { return source.duration(); }
     void set_read_timeout(time_t, time_t = 0) override {} // Only our bounded, cancellable waits.
     void CloseAfterResponse() { read_closed=true; }
+    /// The next `length` bytes are one request's body: httplib asks for 16 KiB at a time, this takes
+    /// up to 256 KiB from the socket (a wait and a recv each) and hands them on from memory.
+    void ExpectBody(std::uint64_t length) { body_left=length; }
     bool Closing() const { return read_closed; }
 private:
     bool Wait(bool write) const {
         if (!write && read_closed) return false;
         const auto until=Clock::now()+std::chrono::seconds{30};
         while (!stopped) {
-            if (write ? source.wait_writable() : (source.is_readable() || source.wait_readable())) return !stopped;
+            if (write ? source.wait_writable() : (is_readable() || source.wait_readable())) return !stopped;
             if (Clock::now() >= until) return false;
         }
         return false;
     }
+    ssize_t Receive(char* bytes, size_t size) {
+        if (ahead_begin == ahead_end && body_left > size) {
+            if (ahead.empty()) ahead.resize(256 << 10);
+            const auto count=source.read(ahead.data(),static_cast<size_t>((std::min)(body_left,std::uint64_t{ahead.size()})));
+            if (count <= 0) return count;
+            ahead_begin=0; ahead_end=static_cast<size_t>(count);
+            body_left-=static_cast<std::uint64_t>(count);
+        }
+        if (ahead_begin < ahead_end) {
+            const auto count=(std::min)(size,ahead_end-ahead_begin);
+            std::copy_n(ahead.data()+ahead_begin,count,bytes);
+            ahead_begin+=count;
+            return static_cast<ssize_t>(count);
+        }
+        const auto count=source.read(bytes,size);
+        if (count > 0) body_left-=(std::min)(body_left,static_cast<std::uint64_t>(count));
+        return count;
+    }
     httplib::Stream& source;
     const std::atomic<bool>& stopped;
     bool read_closed{};
+    std::vector<char> ahead;
+    size_t ahead_begin{}, ahead_end{};
+    std::uint64_t body_left{};
 };
 
 // Request handlers execute synchronously on one worker. This scoped slot lets the response
@@ -241,7 +266,7 @@ Json UploadJson(const UploadSnapshot& info) {
     const auto& p=info.performance;
     return {{"id",info.id}, {"name",info.name}, {"fingerprint",info.fingerprint}, {"tag",info.tag},
         {"phase",info.phase}, {"error",info.error}, {"length",info.length}, {"offset",info.offset},
-        {"received",info.received}, {"free_bytes",info.free_bytes}, {"busy",info.busy}, {"available",info.available},
+        {"received",info.received}, {"unpacks",true}, {"source_length",info.source_length}, {"unpacked",info.unpacked}, {"unpack_total",info.unpack_total}, {"free_bytes",info.free_bytes}, {"busy",info.busy}, {"available",info.available},
         {"destination",info.destination}, {"developer_available",info.developer_available},
         {"developer_free_bytes",info.developer_free_bytes},
         {"performance",{{"confirmed_offset",p.confirmed_offset},{"bytes",p.bytes},{"total_us",p.total_us},
@@ -506,7 +531,8 @@ struct NetworkPortal::Impl {
     }
 
     void Routes() {
-        server->new_task_queue = [] { return new httplib::ThreadPool(4, 4, 8); };
+        // An upload takes up to five connections, and the page asks for the status meanwhile.
+        server->new_task_queue = [] { return new httplib::ThreadPool(8, 8, 16); };
         server->set_tcp_nodelay(true);
         server->set_socket_options([this](socket_t socket) {
             const BOOL exclusive = TRUE;
@@ -1118,6 +1144,7 @@ struct NetworkPortal::Impl {
                 if (request.get_header_value("Content-Type") != "application/offset+octet-stream") { Reply(response,415,{{"error","type"}}); return; }
                 if (!Unsigned(request.get_header_value("Upload-Offset"),offset) ||
                     !Unsigned(request.get_header_value("Content-Length"),length)) { Reply(response,400,{{"error","offset"}}); return; }
+                if (current_portal_stream) current_portal_stream->ExpectBody(length);
                 const auto appended=target->Append(request.matches[1].str(),offset,length,
                     [&](const UploadSink& sink) { return reader([&](const char* bytes, std::size_t count) { return sink(bytes,count); }); });
                 result(response,appended);

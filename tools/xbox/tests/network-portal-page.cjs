@@ -36,7 +36,9 @@ class MemoryBlob{constructor(parts){this.memory=true;this.size=parts.reduce((sum
  await browserScenario({pause:true});
  await browserScenario({queue:true});
  await browserScenario({stall:true});
- console.log('PASS: browser client mocked 5GiB queue/chunks4-16-64/64-bit resume/lost ACK/different file/collision/pause/silent stall; no whole-file arrayBuffer');
+ await browserScenario({lanes:1});await browserScenario({lanes:5,chunk:4});
+ await browserScenario({forget:true});
+ console.log('PASS: browser client mocked 5GiB queue/chunks4-16-64/64-bit resume/lost ACK/different file/collision/pause/silent stall/several connections/blocks lost in memory; no whole-file arrayBuffer');
  for(const language of ['es','en','pt-BR'])for(const kind of ['keys','firmware'])for(const zip of [false,true])await systemScenario(kind,zip,language);
  console.log('PASS: browser keys/firmware, ZIP/loose, review warning checkbox and explicit confirmation (mock HTTP)');
  for(const language of ['es','en','pt-BR'])await libraryScenario(language);
@@ -65,7 +67,7 @@ async function browserScenario(options){
   assert.ok(end-start<=(options.chunk||16)*1048576,'never more than one block of a large file in memory');return end-start<=65536?new Uint8Array(end-start).buffer:{byteLength:end-start};
  }})};
  let job={id:'',phase:'idle',offset:0,received:0,length:0,free_bytes:80*1024**3,available:true,busy:false,error:''};
- let writes=0,lost=false,controlPromise,context,clock=0,stalls=0,busy=0;const watchers=new Map();const completed=[];
+ const waiting=new Map();let open=0,most=0,forgotten=0;let writes=0,lost=false,controlPromise,context,clock=0,stalls=0,busy=0;const watchers=new Map();const completed=[];
  const response=(status,json={},headers={})=>({status,ok:status>=200&&status<300,json:async()=>JSON.parse(JSON.stringify(json)),
   headers:{get:key=>Object.entries(headers).find(([name])=>name.toLowerCase()===key.toLowerCase())?.[1]??null}});
  const fetch=async(url,request={})=>{
@@ -90,25 +92,34 @@ async function browserScenario(options){
   open(method,url){assert.equal(method,'PATCH');this.url=url;this.headers={};}
   setRequestHeader(key,value){this.headers[key]=value;}
   getResponseHeader(key){return key==='Upload-Offset'?String(job.offset):null;}
-  abort(){this.onabort?.();}
+  abort(){if(!this.over){this.over=true;open--;this.onabort?.();}}
   send(blob){
    assert.equal(this.headers['Content-Type'],'application/offset+octet-stream');
-   assert.equal(Number(this.headers['Upload-Offset']),job.offset);
+   const at=Number(this.headers['Upload-Offset']);
+   open++;most=Math.max(most,open);
+   const taken=at>=job.offset&&at+blob.size-job.offset<=128*1048576;
+   if(forgotten&&(!taken||waiting.has(at))){waiting.delete(at);if(!taken){open--;this.over=true;queueMicrotask(()=>{this.status=409;this.responseText='{"error":"offset"}';this.onload();});return;}}
+   assert.ok(taken,'within what the console takes ahead');
+   assert.ok(!waiting.has(at),'no block twice');
    assert.ok(blob.memory,'a block is sent from memory');
    assert.ok(blob.size>0&&blob.size<=(options.chunk||16)*1048576);
    // The second block never gets an answer, nor an error: only the page's own watch can end it.
-   if(options.stall&&writes===1&&!stalls){stalls++;for(let i=0;i<30;i++)queueMicrotask(()=>{clock+=1000;for(const tick of [...watchers.values()])tick();});return;}
-   if(options.stall&&stalls&&!busy){busy++;queueMicrotask(()=>{this.status=409;this.responseText='{"error":"busy"}';this.onload();});return;}
-   job.offset+=blob.size;job.received=job.offset;writes++;
+   if(options.stall&&at>0&&!stalls){stalls++;for(let i=0;i<30;i++)queueMicrotask(()=>{clock+=1000;for(const tick of [...watchers.values()])tick();});return;}
+   if(options.stall&&stalls&&!busy){busy++;open--;this.over=true;queueMicrotask(()=>{this.status=409;this.responseText='{"error":"busy"}';this.onload();});return;}
    queueMicrotask(()=>{
+    if(this.over)return;this.over=true;waiting.set(at,blob.size);writes++;
+    // A console that was suspended: what it had answered but not written yet is gone.
+    if(options.forget&&writes===40){forgotten++;waiting.clear();job.offset-=3*16*1048576;}
+    while(waiting.has(job.offset)){const next=waiting.get(job.offset);waiting.delete(job.offset);job.offset+=next;}
+    job.received=job.offset+[...waiting.values()].reduce((a,b)=>a+b,0);open--;
     if(options.lostAck&&!lost){lost=true;this.onerror();return;}
     this.status=204;this.onload();
-    if(options.pause&&writes===1)controlPromise=vm.runInContext('control("pause")',context);
+    if(options.pause&&!controlPromise)controlPromise=vm.runInContext('control("pause")',context);
    });
   }
  }
  context=vm.createContext({Blob:MemoryBlob,document:{getElementById:element,documentElement:{},body:{classList:{toggle(){},add(){},remove(){}},append(){}}},navigator:{language:'es'},
-  location:{search:'?chunk='+(options.chunk||16),hash:''},URLSearchParams,TextEncoder,Uint8Array,Uint32Array,DataView,
+  location:{search:'?chunk='+(options.chunk||16)+(options.lanes?'&lanes='+options.lanes:''),hash:''},URLSearchParams,TextEncoder,Uint8Array,Uint32Array,DataView,
   performance:options.stall?{now:()=>clock}:performance,XMLHttpRequest:XHR,fetch,btoa:value=>Buffer.from(value,'binary').toString('base64'),
   setTimeout:callback=>{queueMicrotask(callback);return 1;},
   setInterval:(callback,every)=>{if(!options.stall||every!==2000)return 1;const key=watchers.size+2;watchers.set(key,callback);return key;},
@@ -127,8 +138,8 @@ async function browserScenario(options){
  else if(options.collision){
   assert.equal(writes,0);assert.match(element('message').textContent,/existe/);
   element('name').value='renamed.nsp';await callbacks.get('send:click')();assert.equal(job.name,'renamed.nsp');assert.equal(job.phase,'complete');
- }else if(options.pause){assert.equal(job.offset,16*1048576);assert.equal(job.phase,'paused');}
- else{assert.equal(job.offset,length);assert.equal(job.phase,'complete');}
+ }else if(options.pause){assert.ok(job.offset>0&&job.offset<length&&job.offset%1048576===0);assert.equal(job.phase,'paused');}
+ else{assert.equal(job.offset,length);assert.equal(job.phase,'complete');assert.equal(most,options.lanes||4,'connections at once');assert.equal(forgotten,options.forget?1:0);}
  if(job.phase==='complete'){
   assert.equal(element('job').textContent,'Listo para importar.');
   assert.equal(element('progress').value,0);

@@ -67,6 +67,27 @@ jobs:
               -OpenSslInclude $env:OPENSSL_INCLUDE -OpenSslLib $env:OPENSSL_LIB 2>&1 | Tee-Object -Variable text
           $text | Where-Object { "$_" -match '^(FAIL|.*: PASS|.* in [\d.]+ s, sent to)' } | ForEach-Object { "::notice title=mod downloads::$_" }
 
+      # The portal's own server over real TCP: uploads, resumes, solid NSZ, keys and firmware.
+      - name: Portal server
+        shell: pwsh
+        run: |
+          $dep = "$env:RUNNER_TEMP"
+          git clone -q --depth 1 -b v0.46.0 https://github.com/yhirose/cpp-httplib "$dep/httplib"
+          git clone -q --depth 1 -b v1.5.7 https://github.com/facebook/zstd "$dep/zstd"
+          $vs = & "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe" -latest -products * -property installationPath
+          $out = 'build-uwp/test-results/network-portal'
+          New-Item -ItemType Directory -Force "$out/z" | Out-Null
+          $storage = 'network_portal', 'log_export', 'nsp_upload', 'solid_nsz', 'system_upload' | ForEach-Object { "src/jadyx/storage/$_.cpp" }
+          Set-Content -Encoding ascii "$out/build.cmd" @(
+              '@echo off', "call `"$vs\VC\Auxiliary\Build\vcvarsall.bat`" x64",
+              "cl /nologo /O2 /MD /MP /c /DZSTD_DISABLE_ASM `"$dep\zstd\lib\common\*.c`" `"$dep\zstd\lib\compress\*.c`" `"$dep\zstd\lib\decompress\*.c`" /Fo:$out/z/ || exit /b 1",
+              "cl /nologo /O2 /MD /W3 /std:c++20 /EHsc /utf-8 /Zc:preprocessor /DNOMINMAX /DWIN32_LEAN_AND_MEAN /D_WIN32_WINNT=0x0A00 /I src /I `"$dep/httplib`" /I `"$dep/json/include`" /I `"$env:OPENSSL_INCLUDE`" /I `"$dep/zstd/lib`" tools/xbox/tests/network-portal.cpp $($storage -join ' ') /Fo:$out/ /Fe:$out/network-portal.exe /link $out/z/*.obj `"$env:OPENSSL_LIB`" `"$($env:OPENSSL_LIB -replace 'libcrypto','libssl')`" ws2_32.lib iphlpapi.lib crypt32.lib bcrypt.lib user32.lib advapi32.lib WindowsApp.lib || exit /b 1",
+              "$out\network-portal.exe".Replace('/', '\'))
+          & "$env:SystemRoot/System32/cmd.exe" /d /c "$out\build.cmd".Replace('/', '\') 2>&1 | Tee-Object -Variable text
+          $code = $LASTEXITCODE
+          $text | Where-Object { "$_" -match '^(FAIL|PASS|TCP loopback|.*error )' } | ForEach-Object { "::notice title=portal::$_" }
+          exit $code
+
       # The page is one long literal: a compiler that refuses it should do so now, not in an hour.
       - name: Portal page as C++
         shell: cmd

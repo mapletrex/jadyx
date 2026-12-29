@@ -7,7 +7,145 @@
 #include <vector>
 #include <future>
 #include <winioctl.h>
+#include <zstd.h>
 #include "jadyx/storage/nsp_upload.h"
+
+/// Blocks over several connections, in any order, with failures between them.
+void ParallelUploadTests(const std::filesystem::path& fixture) {
+    namespace fs=std::filesystem;
+    using Jadyx::NspUpload;
+    constexpr std::uint64_t MiB=1ULL << 20, part=2*MiB, total=151*MiB+12345;
+    const auto byte=[](std::uint64_t at) { return static_cast<char>((at*2654435761ULL) >> 13 ^ (at >> 21)); };
+    std::vector<char> data(static_cast<size_t>(total));
+    for (std::uint64_t i=0;i<total;++i) data[static_cast<size_t>(i)]=byte(i);
+    const auto send=[&](std::uint64_t at,std::uint64_t size,std::uint64_t stop_after=~0ULL) -> Jadyx::UploadReader {
+        return [&data,at,size,stop_after](const Jadyx::UploadSink& sink) {
+            for (std::uint64_t sent=0;sent<size;) {
+                if (sent>=stop_after) return false;
+                const auto count=(std::min)(size-sent,std::uint64_t{100'000});
+                if (!sink(data.data()+at+sent,static_cast<size_t>(count))) return false;
+                sent+=count;
+            }
+            return true;
+        };
+    };
+    const auto games=fixture/"parallel/games";
+    const auto payload=fixture/"parallel/jadyx/transfers/nsp/payload.part";
+    auto store=std::make_unique<NspUpload>(games);store->SetAvailable(true);
+    const std::string fingerprint(64,'c');
+    Check(store->Create("parallel.nsp",fingerprint,total).status==201,"create parallel transfer");
+    const auto id=store->Snapshot().id;
+    Check(store->Append(id,part,part,send(part,part)).status==204,"a block may come before the one it follows");
+    Check(store->Snapshot().offset==0 && fs::file_size(payload)==0,"and waits for it in memory");
+    Check(store->Append(id,part+1,part,send(part+1,part)).status==409,"unaligned block refused");
+    Check(store->Append(id,NspUpload::Window,part,send(NspUpload::Window,part)).status==409,"block beyond the window refused");
+    Check(store->Append(id,0,part,send(0,part,part/2)).status==400 && store->Snapshot().offset==0,"a dropped connection confirms nothing");
+    Check(store->Snapshot().phase=="paused" && store->Snapshot().received==0,"the last one out leaves it ready to resume");
+    // Every block from five connections; one in seven is cut halfway first and sent again.
+    std::atomic<std::uint64_t> next{0};
+    std::array<std::atomic<std::uint64_t>,5> at{};
+    for (auto& a:at) a=~0ULL;
+    std::atomic<bool> good{true};
+    const auto lane=[&](std::size_t me) {
+        for (;;) {
+            at[me]=next.load();
+            const auto begin=next.fetch_add(part);
+            if (begin>=total) { at[me]=~0ULL; return; }
+            at[me]=begin;
+            const auto size=(std::min)(part,total-begin);
+            for (;;) { std::uint64_t first=~0ULL; for (auto& a:at) first=(std::min)(first,a.load());
+                if (begin+size-first<=NspUpload::Window/2) break; std::this_thread::yield(); }
+            if (begin/part%7==3 && store->Append(id,begin,size,send(begin,size,size/2)).status!=400) good=false;
+            if (store->Append(id,begin,size,send(begin,size)).status!=204) good=false;
+        }
+    };
+    {
+        std::vector<std::jthread> lanes;
+        for (std::size_t i=0;i<at.size();++i) lanes.emplace_back(lane,i);
+    }
+    Check(good && store->Snapshot().offset==total && store->Snapshot().received==total,"all blocks written, each once");
+    Check(store->Ready(id).status==204 && store->Finalize([&](const fs::path& path,std::stop_token) {
+        std::ifstream input{path,std::ios::binary};
+        std::vector<char> read(data.size());input.read(read.data(),static_cast<std::streamsize>(read.size()));
+        Check(read==data && fs::file_size(path)==total,"parallel bytes identical and in order");
+        return std::string{};
+    }).empty(),"parallel upload published");
+    // Asked to stop with blocks in memory: what is written stays, and is resumed.
+    Check(store->Create("again.nsp",fingerprint,total).status==201,"create another");
+    const auto second=store->Snapshot().id;
+    Check(store->Append(second,0,part,send(0,part)).status==204 && store->Append(second,2*part,part,send(2*part,part)).status==204,"one written, one waiting");
+    store->Suspend();
+    Check(store->Snapshot().offset==part && store->Snapshot().received==part,"a suspended upload keeps what it has written");
+    store.reset();store=std::make_unique<NspUpload>(games);
+    Check(store->Snapshot().offset==part && store->Snapshot().phase=="paused","and so does a restart");
+    store->SetAvailable(true);
+    Check(store->Discard(second).status==204,"discard");
+    std::puts("PASS: parallel blocks out of order, cut connections, window, suspension");
+}
+
+/// A solid NSZ becomes a block one, which holds the same bytes.
+void SolidNszTests(const std::filesystem::path& fixture) {
+    namespace fs=std::filesystem;
+    using Bytes=std::vector<unsigned char>;
+    const auto put=[](Bytes& out,std::uint64_t value,int size) { for (int i=0;i<size;++i) out.push_back(static_cast<unsigned char>(value >> (8*i))); };
+    const auto get=[](const Bytes& in,std::size_t at,int size) { std::uint64_t value{}; for (int i=0;i<size;++i) value|=std::uint64_t{in.at(at+i)} << (8*i); return value; };
+    Bytes nca(5'300'001);
+    std::uint32_t seed=7;
+    for (std::size_t i=0;i<nca.size();++i) { if (i%5==0) seed=seed*1664525+1013904223; nca[i]=static_cast<unsigned char>(seed >> 24); }
+    const auto solid=[&](bool damage) {
+        Bytes ncz(nca.begin(),nca.begin()+0x4000);
+        for (const char c:std::string_view{"NCZSECTN"}) ncz.push_back(static_cast<unsigned char>(c));
+        put(ncz,2,8);
+        const std::uint64_t middle=0x200000;
+        for (const auto& [from,to]:{std::pair{std::uint64_t{0x4000},middle},std::pair{middle,std::uint64_t{nca.size()}}}) {
+            put(ncz,from,8);put(ncz,to-from,8);put(ncz,3,8);put(ncz,0,8);for (int i=0;i<32;++i) ncz.push_back(9);
+        }
+        Bytes packed(ZSTD_compressBound(nca.size()));
+        packed.resize(ZSTD_compress(packed.data(),packed.size(),nca.data()+0x4000,nca.size()-0x4000,5));
+        if (damage) packed.resize(packed.size()/2);
+        ncz.insert(ncz.end(),packed.begin(),packed.end());
+        const std::string names=std::string(32,'a')+".ncz"+'\0'+"b.tik"+'\0'+std::string(21,'\0');
+        Bytes file;
+        for (const char c:std::string_view{"PFS0"}) file.push_back(static_cast<unsigned char>(c));
+        put(file,2,4);put(file,names.size(),4);put(file,0,4);
+        put(file,0,8);put(file,ncz.size(),8);put(file,0,8);
+        put(file,ncz.size(),8);put(file,700,8);put(file,37,8);
+        for (const char c:names) file.push_back(static_cast<unsigned char>(c));
+        file.insert(file.end(),ncz.begin(),ncz.end());
+        file.insert(file.end(),700,'T');
+        return file;
+    };
+    Jadyx::NspUpload store{fixture/"solid/games"};store.SetAvailable(true);
+    const auto upload=[&](const Bytes& file,const char* name,const Jadyx::NspValidator& validate) {
+        Check(store.Create(name,std::string(64,'d'),file.size()).status==201,"create NSZ transfer");
+        const auto id=store.Snapshot().id;
+        Check(store.Append(id,0,file.size(),[&](const auto& sink) { return sink(reinterpret_cast<const char*>(file.data()),file.size()); }).status==204,"send NSZ");
+        Check(store.Ready(id).status==204,"NSZ complete");
+        return store.Finalize(validate);
+    };
+    const auto original=solid(false);
+    const auto check=[&](const fs::path& path,std::stop_token) {
+        std::ifstream input{path,std::ios::binary};
+        const Bytes made{std::istreambuf_iterator<char>{input},{}};
+        const std::size_t head=16+48+64;
+        const auto at=head+0x4000+16+128,size=static_cast<std::size_t>(get(made,24,8)),body=nca.size()-0x4000,blocks=(body+131071)/131072;
+        Check(std::equal(original.begin()+head,original.begin()+at,made.begin()+head),"header and sections kept");
+        Check(std::string_view{reinterpret_cast<const char*>(made.data()+at),8}=="NCZBLOCK" && made[at+8]==2 && made[at+9]==1 && made[at+11]==17,"block header");
+        Check(get(made,at+12,4)==blocks && get(made,at+16,8)==body,"block count and size");
+        for (std::size_t i=0;i<blocks;++i) Check(get(made,at+24+4*i,4)==(std::min)(std::size_t{131072},body-i*131072),"block sizes");
+        Check(size==at-head+24+4*blocks+body && std::equal(nca.begin()+0x4000,nca.end(),made.begin()+at+24+4*blocks),"the same bytes, unpacked");
+        Check(get(made,40,8)==size && made.size()==head+size+700 && made.back()=='T',"the file after it moved along");
+        return std::string{"keys"};
+    };
+    Check(upload(original,"solid.nsz",check)=="keys","validator sees the readable file");
+    const auto rejected=store.Snapshot();
+    Check(rejected.source_length==original.size() && rejected.length>original.size() && rejected.offset==rejected.length && !rejected.unpack_total,"known by the size it was sent with");
+    Check(store.Ready(rejected.id).status==204 && store.Finalize([](const auto&,auto) { return std::string{}; }).empty(),"validated again without sending or unpacking");
+    Check(upload(solid(true),"cut.nsz",[](const auto&,auto) { return std::string{}; })=="incomplete" && !fs::exists(fixture/"solid/games/cut.nsz"),"damaged stream refused");
+    Check(!fs::exists(fixture/"solid/jadyx/transfers/nsp/payload.part.blocks"),"nothing left behind");
+    Check(store.Discard(store.Snapshot().id).status==204,"discard damaged");
+    std::puts("PASS: solid NSZ made readable on arrival, damaged one refused");
+}
 
 // Included by the native TCP harness; validation callback is deliberately synthetic.
 // Real CNMT/NCA validation is a separate UWP object + manual gate with the user's own dump.
@@ -32,6 +170,8 @@ void UploadTests(int port, bool large) {
             return true;
         };
     };
+    ParallelUploadTests(fixture);
+    SolidNszTests(fixture);
     auto store=std::make_unique<NspUpload>(games);
     store->SetAvailable(true);
     const std::string fingerprint(64,'a');
