@@ -5,6 +5,8 @@
 #include <chrono>
 #include <string>
 
+#include <windows.h>
+
 #include "common/host_memory.h"
 #include "common/permafrost.h"
 #include "common/settings.h"

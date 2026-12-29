@@ -322,7 +322,9 @@ nothing to do with the GPU.
    The budget is learned per game: 64 MiB per core by default, then 32 and 16. A session whose free
    memory fell below 256 MiB lowers the next one a step; a long session that always kept 1 GiB free
    raises it back. A full profile at 115 MiB per core used to cost one game 1 GiB of the limit.
-4. Learning continues during play, so each session adds what the previous one missed.
+4. Learning continues during play, so each session adds what the previous one missed. It is saved a
+   minute into the game and then every two to eight, so a crash or closing from the console's menu
+   keeps it. Once the warm-up ends, the profile itself leaves memory.
 
 **Why it is safe.** A profile is only a hint. Before a block is compiled from it, the block must sit
 in executable, non-writable memory that the game loaded, and its instructions must match the stored
