@@ -47,6 +47,10 @@ add_executable(jadyx WIN32
     library/save_fingerprint.h
     library/save_transfer.cpp
     library/save_transfer.h
+    library/save_vault.cpp
+    library/save_vault.h
+    library/save_zip.cpp
+    library/save_zip.h
     pulse/pulse_screen.cpp
     pulse/pulse_screen.h
     pulse/pulse_store_gate.cpp

@@ -44,7 +44,7 @@ class MemoryBlob{constructor(parts){this.memory=true;this.size=parts.reduce((sum
  for(const language of ['es','en','pt-BR'])await libraryScenario(language);
  console.log('PASS: browser library, update upload with kind/game metadata, two-press content and game deletion (mock HTTP)');
  for(const language of ['es','en','pt-BR'])await saveScenario(language);
- console.log('PASS: browser save tab: structure guide, file checks before upload, console refusals shown with their detail and discarded, save metadata, zip download (mock HTTP)');
+ console.log('PASS: browser save tab: structure guide, file checks before upload, console refusals shown with their detail and discarded, save metadata, zip download, past versions, every save in one file and back (mock HTTP)');
  for(const language of ['es','en','pt-BR'])await shadersScenario(language);
  console.log('PASS: browser shaders tab: file checks before upload, shaders metadata, refusal discarded, list download (mock HTTP)');
  for(const language of ['es','en','pt-BR']){await amiiboScenario(language);await amiiboScenario(language,true);}
@@ -273,19 +273,27 @@ async function saveScenario(language){
  const app='0100000000010000',upload='e'.repeat(32);
  let poll;
  let content={},refuse='',exported={status:200,body:'PK\x05\x06'};
+ let removal={serial:0,phase:''},saves={saves:2,pending:2,downloaded:0},damaged=false;
+ const old='1799900000-0123abcd-0123456789abcdef';
+ const versions=[{id:'1800000000-0123abcd-fedcba9876543210',time:1800000000,bytes:5000,mine:true},{id:old,time:1799900000,bytes:3145728,mine:false}];
  const response=(status,data={},headers={})=>({status,ok:status>=200&&status<300,json:async()=>JSON.parse(JSON.stringify(data)),
   blob:async()=>new Blob([data]),headers:{get:k=>headers[k]??null}});
  const fetch=async(url,request={})=>{
   if(url==='/api/v1/pair')return response(200,{session:'test-session'});
   assert.equal(request.headers.Authorization,'Bearer test-session');requests.push((request.method||'GET')+' '+url);
-  if(url==='/api/v1/status')return response(200,{uploads:true,transfer:{busy:exported.busy},library:true,content,install:{done:0,total:0},removal:{serial:0,phase:''}});
-  if(url==='/api/v1/library')return response(200,{revision:1,games:[{id:app,name:'Game',developer:'Dev',version:'1.0.0',removable:true}]});
+  if(url==='/api/v1/status')return response(200,{uploads:true,transfer:{busy:exported.busy},library:true,content,install:{done:0,total:0},removal});
+  if(url==='/api/v1/library')return response(200,{revision:1,saves,games:[{id:app,name:'Game',developer:'Dev',version:'1.0.0',removable:true}]});
   if(url.endsWith('/cover'))return response(404,{error:'cover'});
   if(url==='/api/v1/library/'+app+'/content')return response(200,{contents:[]});
+  if(url==='/api/v1/library/'+app+'/saves')return response(200,{versions});
+  if(url==='/api/v1/library/'+app+'/saves/'+old)return response(200,'PK');
+  if(url==='/api/v1/library/'+app+'/saves/'+old+'/restore'){assert.equal(request.method,'POST');
+   removal={serial:removal.serial+1,game:app,content:old,destination:'save',phase:damaged?'failed':'complete',error:damaged?'version_damaged':''};return response(202,{removal});}
+  if(url==='/api/v1/saves'){saves={saves:2,pending:0,downloaded:1800000100};return response(200,'PK',{'X-Jadyx-Skipped':'1'});}
   if(url==='/api/v1/library/'+app+'/save')return exported.status===200?response(200,exported.body):response(exported.status,{error:exported.error});
   if(url==='/api/v1/content/uploads'){
    const metadata=Object.fromEntries(request.headers['Upload-Metadata'].split(',').map(s=>{const [key,b64]=s.split(' ');return[key,Buffer.from(b64,'base64').toString('utf8')];}));
-   assert.equal(metadata.kind,'save');assert.equal(metadata.application,app);assert.equal(metadata.filename,'mi partida.zip');
+   assert.equal(metadata.kind,'save');assert.equal(metadata.application,app);assert.ok(['mi partida.zip','Jadyx-saves.zip'].includes(metadata.filename));
    content={id:upload,name:metadata.filename,fingerprint:metadata.fingerprint,tag:'save:'+app,length:Number(request.headers['Upload-Length']),offset:0,received:0,phase:'receiving',busy:true,available:true};
    return response(201,{}, {Location:'/api/v1/content/uploads/'+upload});
   }
@@ -303,13 +311,41 @@ async function saveScenario(language){
  }
  const fileOf=(name,bytes)=>{const blob=new Blob([Buffer.from(bytes)]);return{name,size:blob.size,lastModified:1,slice:(a,b)=>blob.slice(a,b)};};
  const zip=fileOf('mi partida.zip',[0x50,0x4B,0x03,0x04,...Array(60).fill(7)]);
- const context=vm.createContext({Blob:MemoryBlob,document:{getElementById:element,createElement:make,documentElement:{},body:{classList:{toggle(){},add(){},remove(){}},append(){}}},navigator:{language},location:{search:'',hash:''},URLSearchParams,TextEncoder,Uint8Array,Uint32Array,DataView,
+ const context=vm.createContext({Blob:MemoryBlob,document:{getElementById:element,createElement:make,documentElement:{},body:{classList:{toggle(){},add(){},remove(){}},append(){}}},navigator:{language},location:{search:'',hash:''},URLSearchParams,TextEncoder,TextDecoder,Uint8Array,Uint32Array,DataView,
   performance,XMLHttpRequest:XHR,fetch,URL:{createObjectURL:()=>'blob:x',revokeObjectURL(){}},btoa:v=>Buffer.from(v,'binary').toString('base64'),
   setTimeout:(cb,ms)=>{if(!(ms>=6000))queueMicrotask(cb);return 1;},clearTimeout:()=>{},setInterval:(callback,every)=>{if(every!==2000)poll=callback;return 1;},clearInterval:()=>{}});
  vm.runInContext(script,context);
  element('code').value='1234';await element('pair').listeners.submit({preventDefault(){}});
- await delay();click(element('games').children[0]);await delay();
+ await delay();
+ // Save Guardian: what is only on the console, every save in one file, and that file loaded again.
+ const guard=element('guardian'),told=()=>element('guardian-text').textContent;
+ assert.equal(guard.hidden,false);assert.match(guard.className,/due/);assert.match(told(),/2/);
+ const due=told();await click(element('guardian-download'));await delay();
+ assert.equal(links.pop().download,'Jadyx-saves.zip');assert.match(element('guardian-note').textContent,/1/,'what did not fit is said');
+ assert.ok(!/due/.test(guard.className)&&told()!==due);
+ const entry=name=>{const b=Buffer.alloc(46+name.length);b.writeUInt32LE(0x02014b50,0);b.writeUInt16LE(name.length,28);b.write(name,46);return b;};
+ const bundle=names=>{const central=Buffer.concat(names.map(entry)),end=Buffer.alloc(22);end.writeUInt32LE(0x06054b50,0);end.writeUInt32LE(central.length,12);end.writeUInt32LE(8,16);
+  return fileOf('Jadyx-saves.zip',[0x50,0x4B,3,4,0,0,0,0,...central,...end]);};
+ const choose=async file=>{element('guardian-file').files=[file];await element('guardian-file').listeners.change();};
+ await choose(bundle(['0100FFFF00000000/a']));assert.equal(element('guardian-send').hidden,true,'no game of this console');assert.notEqual(element('guardian-found').textContent,'');
+ await choose(fileOf('x.zip',[0x50,0x4B,3,4,...Array(40).fill(0)]));assert.equal(element('guardian-send').hidden,true,'a cut file');
+ await choose(bundle(['0100000000010000/system.bin','0100000000010000/b/','0100FFFF00000000/a']));
+ assert.equal(element('guardian-send').hidden,false);assert.match(element('guardian-found').textContent,/Game/);
+ const untouched=requests.length;await click(element('guardian-send'));assert.ok(!requests.slice(untouched).some(r=>r.startsWith('POST')),'asks first');
+ await click(element('guardian-send'));await delay();
+ assert.equal(content.phase,'complete');assert.equal(content.tag,'save:'+app);assert.match(element('guardian-note').textContent,/1/);assert.equal(element('guardian-send').hidden,true);
+ content={};await poll();
+ click(element('games').children[0]);await delay();
  click(element('kind-save'));await delay();
+ // Past versions: listed, downloaded, and put back on the second press.
+ const row=n=>element('versions').children[n],press=(n,b)=>click(row(n).children[1].children[b]);
+ assert.equal(element('versions-box').hidden,false);assert.equal(element('versions').children.length,2);
+ assert.match(row(0).children[0].children[1].textContent,/^5 KiB · /);assert.match(row(1).children[0].children[1].textContent,/ · /);
+ await press(1,0);await delay();assert.match(links.pop().download,/^0100000000010000-2027-01-1\d-save\.zip$/);
+ await press(1,1);assert.ok(!requests.some(r=>r.endsWith('/restore')),'the first press only asks');
+ await press(1,1);await delay();assert.ok(requests.includes('POST /api/v1/library/'+app+'/saves/'+old+'/restore'));
+ assert.notEqual(element('library-note').textContent,'');assert.equal(element('save-error').hidden,true);
+ damaged=true;await press(1,1);await press(1,1);await delay();assert.equal(element('save-error').hidden,false);element('save-file').listeners.change();
  assert.equal(element('save-pane').hidden,false);assert.equal(element('items').hidden,true);assert.equal(element('content-zone').hidden,true);
  assert.notEqual(element('kind-save').textContent,'');assert.notEqual(element('save-warning').textContent,'');
  // The guide names this game's folder.

@@ -146,6 +146,8 @@ button.move.dev:hover:not(:disabled){color:var(--cyan);border-color:rgba(46,181,
 #save-intro,#save-warning,#shaders-intro,#shaders-note{font-size:13px;margin:0 0 16px}#save-pane .drop,#shaders-pane .drop{margin-top:20px}#save-warning,#shaders-note{margin-top:12px}#logs-help{margin-top:6px;max-width:44em}
 #save-error{margin:0 0 16px;padding:12px 14px;border-radius:12px;color:var(--warn);background:rgba(240,194,122,.08);border:1px solid rgba(240,194,122,.24);overflow-wrap:anywhere}
 button.link{height:auto;padding:0;border:0;background:none;color:var(--cyan);text-decoration:underline;font-weight:500}button.link:hover:not(:disabled){background:none}
+#guardian{margin:0 0 20px}#guardian.due{border-color:rgba(240,194,122,.4);background:rgba(240,194,122,.08)}#guardian p,#versions-intro{font-size:13px;margin:6px 0 0}#guardian .actions{margin-top:14px}
+#guardian .drop{margin-top:16px}#guardian-note:empty,#guardian-found:empty{display:none}#versions-box{margin-top:24px}#versions-intro{margin-bottom:12px}
 #save-help{margin:0 0 20px;padding:14px 16px;border-radius:12px;background:var(--row);border:1px solid var(--line)}#save-help.flash{border-color:var(--cyan)}
 #save-help pre{margin:0 0 10px;font:13px/1.5 ui-monospace,Consolas,monospace;overflow-x:auto;color:var(--text)}#save-help p{font-size:13px;margin-top:6px}
 footer{display:flex;align-items:center;justify-content:center;gap:8px;padding:24px 16px 32px;font-size:13px;color:var(--muted)}footer .ico{width:16px;height:16px}
@@ -220,6 +222,10 @@ a.pill#nx-open{color:var(--canvas);background:var(--text);border-color:transpare
 <progress id="progress" max="1" value="0"></progress><div class="stats"><p id="confirmed"></p><p id="rate"></p><p id="eta"></p><p id="queue"></p></div></div></section>
 <section id="library" class="card" hidden><p id="library-note" role="status" aria-live="polite"></p>
 <div id="library-list"><div class="head-row"><div class="head"><h2 id="library-title">Your library</h2><p id="library-intro">Open a game to manage its updates, DLC and save, or to delete it.</p></div><button class="primary" id="library-add" hidden></button></div>
+<div class="panel" id="guardian" hidden><b id="guardian-title">Save Guardian</b><p id="guardian-text" role="status"></p>
+<div class="actions"><button id="guardian-download" class="primary" type="button"></button><button id="guardian-open" type="button"></button></div>
+<div id="guardian-load" hidden><label class="drop"><input id="guardian-file" type="file" accept=".zip"><strong id="guardian-pick"></strong><span class="picked" id="guardian-picked"></span></label>
+<p id="guardian-found"></p><div class="actions"><button id="guardian-send" class="primary" type="button"></button></div></div><p id="guardian-note" role="status" aria-live="polite"></p></div>
 <div class="grid" id="games"></div><p id="library-empty" hidden>No games yet.</p></div>
 <div id="game" hidden><button class="back" id="game-back">← Library</button>
 <div class="hero"><div class="art" id="game-art"></div><div><h2 id="game-name"></h2><p id="game-meta"></p></div><button class="danger" id="game-remove">Delete game</button></div>
@@ -238,7 +244,8 @@ a.pill#nx-open{color:var(--canvas);background:var(--text);border-color:transpare
 <strong id="save-pick">Choose the save (.zip, .7z or .rar)</strong><span id="save-drop">or drop it here</span><span class="picked" id="save-picked"></span></label>
 <p id="save-warning"></p><div id="save-error" role="alert" hidden><span id="save-error-text"></span> <button class="link" id="save-error-help" type="button"></button></div>
 <div class="actions"><button id="save-send" class="primary">Load save</button><button id="save-help-toggle" type="button"></button></div>
-<div id="save-help" hidden><pre id="save-tree"></pre><p id="save-pc"></p><p id="save-rules"></p></div></div>
+<div id="save-help" hidden><pre id="save-tree"></pre><p id="save-pc"></p><p id="save-rules"></p></div>
+<div id="versions-box" hidden><b id="versions-title"></b><p id="versions-intro"></p><ul class="items" id="versions"></ul></div></div>
 <div class="actions"><button id="content-send" class="primary">Upload and install</button><button id="content-pause">Pause</button><button class="danger" id="content-discard">Discard partial file</button></div>
 <div class="panel" id="content-panel" hidden><div class="panel-top"><p id="content-job" role="status" aria-live="polite"></p><span class="pct" id="content-percent"></span></div>
 <progress id="content-progress" max="1" value="0"></progress><div class="stats"><p id="content-rate"></p><p id="content-eta"></p></div></div></div></section>
@@ -1010,6 +1017,34 @@ const shaderWords=pt?{tab:'Shaders',intro:'Os shaders que este console já prepa
 for(const [id,key]of [['kind-shaders','tab'],['shaders-intro','intro'],['shaders-download','download'],['shaders-pick','pick'],['shaders-send','send'],['shaders-note','note']])$(id).textContent=shaderWords[key];
 function shaderError(error){const word=String(error&&error.message||error).split(':')[0];$('message').textContent=shaderWords[word]||libraryWords[word]||words[word]||libraryWords.failed;}
 // The errors the guide answers: what the archive holds, not how it travelled.
+// Save Guardian: the versions the console keeps by itself, and every save in one file for the phone,
+// the only copy that outlives a change of the console's Dev storage.
+const guardWords=pt?{
+ download:'Baixar todos os saves',open:'Carregar um backup',pick:'Selecionar o Jadyx-saves.zip',send:'Carregar em {n} jogos',send_one:'Carregar em 1 jogo',confirm:'Substituir os saves atuais?',
+ none:'O Jadyx guarda cópias dos seus saves sozinho. Se você perdeu os seus, carregue aqui o backup que baixou.',
+ due:'{n} jogos têm progresso que só existe neste console. Baixe para não perdê-lo se o armazenamento for apagado.',due_one:'1 jogo tem progresso que só existe neste console. Baixe para não perdê-lo se o armazenamento for apagado.',
+ safe:'Todos os seus saves foram baixados em {date}. Nada mudou desde então.',preparing:'Preparando seus saves…',done:'Pronto: guarde bem o Jadyx-saves.zip.',skipped:'{n} jogos são grandes demais para este arquivo: baixe-os na aba Save de cada um.',
+ found:'No arquivo: {names}.',missing:'Ainda não instalados aqui, ficam para depois: {n}.',nothing:'Este arquivo não tem saves dos jogos deste console.',loading:'Carregando {name} ({i} de {n})…',loaded:'Saves carregados: {n}.',load_failed:'Não foi possível carregar: {names}.',
+ versions:'Versões anteriores',intro:'Guardadas sozinhas cada vez que você joga. Restaurar guarda antes o save atual.',empty:'Ainda não há versões.',restore:'Restaurar',restore_confirm:'Restaurar?',get:'Baixar',
+ other:'outro perfil',now:'atual',restoring:'Restaurando…',restored:'Save restaurado. O anterior continua na lista.',version:'Essa versão não está mais no console.',version_damaged:'Essa cópia está danificada e não foi usada. Tente outra.'
+}:es?{
+ download:'Descargar todas las partidas',open:'Cargar una copia',pick:'Elegir Jadyx-saves.zip',send:'Cargar en {n} juegos',send_one:'Cargar en 1 juego',confirm:'¿Reemplazar las partidas actuales?',
+ none:'Jadyx guarda copias de tus partidas por su cuenta. Si perdiste las tuyas, carga aquí la copia que descargaste.',
+ due:'{n} juegos tienen progreso que solo está en esta consola. Descárgalo para no perderlo si se borra el almacenamiento.',due_one:'1 juego tiene progreso que solo está en esta consola. Descárgalo para no perderlo si se borra el almacenamiento.',
+ safe:'Descargaste todas tus partidas el {date}. Nada ha cambiado desde entonces.',preparing:'Preparando tus partidas…',done:'Listo: guarda bien Jadyx-saves.zip.',skipped:'{n} juegos son demasiado grandes para este archivo: descárgalos en la pestaña Partida de cada uno.',
+ found:'En el archivo: {names}.',missing:'Aún no instalados aquí, quedan para después: {n}.',nothing:'Este archivo no tiene partidas de los juegos de esta consola.',loading:'Cargando {name} ({i} de {n})…',loaded:'Partidas cargadas: {n}.',load_failed:'No se pudo cargar: {names}.',
+ versions:'Versiones anteriores',intro:'Se guardan solas cada vez que juegas. Al restaurar una, antes se guarda la partida actual.',empty:'Todavía no hay versiones.',restore:'Restaurar',restore_confirm:'¿Restaurar?',get:'Descargar',
+ other:'otro perfil',now:'actual',restoring:'Restaurando…',restored:'Partida restaurada. La anterior sigue en la lista.',version:'Esa versión ya no está en la consola.',version_damaged:'Esa copia está dañada y no se usó. Prueba otra.'
+}:{
+ download:'Download all saves',open:'Load a backup',pick:'Choose Jadyx-saves.zip',send:'Load into {n} games',send_one:'Load into 1 game',confirm:'Replace the current saves?',
+ none:'Jadyx keeps copies of your saves by itself. If you lost yours, load the backup you downloaded here.',
+ due:'{n} games have progress that is only on this console. Download it so you keep it if the storage is erased.',due_one:'1 game has progress that is only on this console. Download it so you keep it if the storage is erased.',
+ safe:'You downloaded all your saves on {date}. Nothing has changed since.',preparing:'Preparing your saves…',done:'Done: keep Jadyx-saves.zip somewhere safe.',skipped:'{n} games are too large for this file: download them from their own Save tab.',
+ found:'In the file: {names}.',missing:'Not installed here yet, left for later: {n}.',nothing:'This file has no saves for the games on this console.',loading:'Loading {name} ({i} of {n})…',loaded:'Saves loaded: {n}.',load_failed:'Could not load: {names}.',
+ versions:'Past versions',intro:'Kept by itself every time you play. Restoring one keeps the current save first.',empty:'No versions yet.',restore:'Restore',restore_confirm:'Restore?',get:'Download',
+ other:'another profile',now:'current',restoring:'Restoring…',restored:'Save restored. The one before is still in the list.',version:'That version is no longer on the console.',version_damaged:'That copy is damaged and was not used. Try another one.'};
+Object.assign(saveWords,{version:guardWords.version,version_damaged:guardWords.version_damaged});
+for(const [id,key]of [['guardian-download','download'],['guardian-open','open'],['guardian-pick','pick'],['versions-title','versions'],['versions-intro','intro']])$(id).textContent=guardWords[key];
 const saveStructural=['empty','not_save','wrong_game','archive_unsafe','bad_name','not_archive','save_file','save_folder','save_unknown'];
 for(const [id,key]of [['kind-save','tab'],['save-intro','intro'],['save-download','download'],['save-pick','pick'],['save-drop','drop'],['save-send','send'],
  ['save-warning','warning'],['save-help-toggle','help'],['save-error-help','help'],['save-pc','pc'],['save-rules','rules']])$(id).textContent=saveWords[key];
@@ -1044,6 +1079,92 @@ async function checkSave(file){
  const seven=b[0]===0x37&&b[1]===0x7A&&b[2]===0xBC&&b[3]===0xAF&&b[4]===0x27&&b[5]===0x1C;
  return zip||rar||seven?'':'not_archive';
 }
+let saves=null,versions=null,versionsKey='',backup=null,backupRunning=false;
+const dateOf=seconds=>new Date(seconds*1000).toLocaleString(undefined,{dateStyle:'medium',timeStyle:'short'});
+async function loadVersions(){
+ const id=gameId;if(!id||kind!=='save')return;
+ try{const data=await(await api('/api/v1/library/'+id+'/saves')).json();if(id===gameId){versions=data.versions;renderVersions();}}catch{}
+}
+// Drawn again only when something in it changed: the page renders every second, and a button must
+// not be replaced under a finger.
+function renderVersions(){
+ const busy=libraryBusy(),r=state.removal||{},key=JSON.stringify([gameId,versions,busy,saveDownloading,armed.startsWith('version:')?armed:'',r.phase,r.content]);
+ if(key===versionsKey)return;versionsKey=key;
+ $('versions-box').hidden=!versions;if(!versions)return;
+ let first=true;
+ $('versions').replaceChildren(...(versions.length?versions.map(v=>{
+  const row=node('li'),text=node('span'),actions=node('div','row-actions'),current=v.mine&&first;if(v.mine)first=false;
+  text.append(node('b','',dateOf(v.time)),node('small','',[v.bytes<1048576?Math.max(1,Math.round(v.bytes/1024))+' KiB':size(v.bytes),current?guardWords.now:'',v.mine?'':guardWords.other].filter(Boolean).join(' · ')));
+  const get=node('button','',guardWords.get),back=node('button','',armed==='version:'+v.id?guardWords.restore_confirm:guardWords.restore);
+  get.type=back.type='button';get.disabled=saveDownloading;back.disabled=busy;
+  get.addEventListener('click',()=>downloadSave('/saves/'+v.id,gameId.toUpperCase()+'-'+new Date(v.time*1000).toISOString().slice(0,10)+'-save.zip'));
+  back.addEventListener('click',()=>restoreVersion(v.id));
+  actions.append(get,back);row.append(text,actions);return row;
+ }):[node('li','empty',guardWords.empty)]));
+}
+async function restoreVersion(id){
+ if(libraryBusy()||!arm('version:'+id))return;
+ clearSaveError();$('message').textContent='';$('library-note').textContent='';
+ try{const data=await(await api('/api/v1/library/'+gameId+'/saves/'+id+'/restore',{method:'POST'})).json();removalSerial=data.removal.serial;await refresh();}
+ catch(error){saveError(error);}
+ render();
+}
+async function downloadSave(path,name){
+ if(!gameId||saveDownloading)return;const id=gameId;
+ saveDownloading=true;clearSaveError();$('library-note').textContent='';$('message').textContent='';render();
+ try{saveBlob(await(await api('/api/v1/library/'+id+path)).blob(),name);$('library-note').textContent=saveWords.downloaded;}
+ catch(error){saveError(error,true);}finally{saveDownloading=false;render();}
+}
+function renderGuardian(){
+ $('guardian').hidden=!saves;if(!saves)return;
+ const n=saves.pending;$('guardian').className='panel'+(n?' due':'');
+ $('guardian-text').textContent=!saves.saves?guardWords.none:n?(n===1?guardWords.due_one:guardWords.due.replace('{n}',n)):guardWords.safe.replace('{date}',dateOf(saves.downloaded));
+ $('guardian-download').hidden=!saves.saves;$('guardian-download').disabled=saveDownloading||backupRunning;
+ $('guardian-open').disabled=$('guardian-file').disabled=backupRunning;
+ const count=backup?backup.here.length:0;$('guardian-send').hidden=!count;$('guardian-send').disabled=libraryBusy()||backupRunning;
+ $('guardian-send').textContent=armed==='backup'?guardWords.confirm:count===1?guardWords.send_one:guardWords.send.replace('{n}',count);
+}
+// The games a downloaded backup has: the folders of its listing, at the end of the file.
+async function readBackup(file){
+ const tail=new DataView(await file.slice(-22).arrayBuffer());
+ if(tail.byteLength<22||tail.getUint32(0,true)!==0x06054b50)throw Error('not_archive');
+ const bytes=new Uint8Array(await file.slice(tail.getUint32(16,true),tail.getUint32(16,true)+tail.getUint32(12,true)).arrayBuffer()),view=new DataView(bytes.buffer),ids=new Set();
+ for(let at=0;at+46<=bytes.length&&view.getUint32(at,true)===0x02014b50;at+=46+view.getUint16(at+28,true)+view.getUint16(at+30,true)+view.getUint16(at+32,true)){
+  const name=new TextDecoder().decode(bytes.subarray(at+46,at+63));if(/^01[0-9A-F]{14}\/$/i.test(name))ids.add(name.slice(0,16).toLowerCase());
+ }
+ return ids;
+}
+async function chooseBackup(){
+ picked('guardian-picked','guardian-file');backup=null;$('guardian-found').textContent=$('guardian-note').textContent='';
+ const file=$('guardian-file').files[0];
+ if(file)try{
+  const problem=await checkSave(file);if(problem)throw Error(problem);
+  const ids=await readBackup(file),here=games.filter(g=>!gone.has(g.id)&&ids.has(g.id)),missing=ids.size-here.length;
+  backup={file,here};
+  $('guardian-found').textContent=(here.length?guardWords.found.replace('{names}',here.map(g=>g.name).join(', ')):guardWords.nothing)+(missing?' '+guardWords.missing.replace('{n}',missing):'');
+ }catch(error){$('guardian-found').textContent=saveWords[error.message]||saveWords.failed;}
+ render();
+}
+async function loadBackup(){
+ if(!backup||libraryBusy()||!arm('backup'))return;
+ const {file,here}=backup,failed=[];let done=0;
+ backupRunning=contentRunning=true;stopped=false;$('message').textContent='';render();
+ try{for(const game of here){
+  if(stopped)break;
+  $('guardian-note').textContent=guardWords.loading.replace('{name}',game.name).replace('{i}',done+failed.length+1).replace('{n}',here.length);
+  const target={...contentTarget(),tag:'save:'+game.id,metadata:{kind:'save',application:game.id}};rates=[];
+  try{await sendFile(file,file.name,target);done++;}
+  catch(error){
+   failed.push(game.name);const s=state.content||{};
+   if(s.id&&s.phase!=='complete'&&s.tag===target.tag)try{await api(target.base+'/'+s.id,{method:'DELETE'});await refresh();}catch{}
+   if(['lost','same','busy'].includes(error.message)){$('message').textContent=words[error.message]||'';break;}
+  }
+ }}finally{
+  backupRunning=contentRunning=false;currentXHR=null;backup=null;$('guardian-file').value='';$('guardian-picked').textContent=$('guardian-found').textContent='';
+  $('guardian-note').textContent=[done?guardWords.loaded.replace('{n}',done):'',failed.length?guardWords.load_failed.replace('{names}',failed.join(', ')):''].filter(Boolean).join(' ');
+  try{await refresh();}catch{}loadLibrary();render();
+ }
+}
 let games=[],revision=-1,libraryAt=0,gameId='',kind='update',contents=null,armed='',armedTimer=0,removalSerial=0,lastContent='',contentWhere='internal';
 const covers=new Map(),gone=new Set();
 const contentTarget=()=>({key:'content',base:'/api/v1/content/uploads',tag:kind+':'+gameId,metadata:kind==='save'||kind==='shaders'?{kind,application:gameId}:{kind,application:gameId,destination:contentWhere},rate:'content-rate',eta:'content-eta'});
@@ -1064,7 +1185,7 @@ function showCover(art,id){art.dataset.id=id;cover(id,art);}
 async function loadLibrary(){
  if(!session||!state.library)return;libraryAt=Date.now();
  try{
-  const data=await(await api('/api/v1/library')).json();
+  const data=await(await api('/api/v1/library')).json();saves=data.saves||null;renderGuardian();
   if(data.revision!==revision){
    revision=data.revision;
    for(const url of covers.values())url.then(u=>u&&URL.revokeObjectURL(u));covers.clear();
@@ -1091,7 +1212,7 @@ async function loadContents(){
 function openGame(id,fresh){
  const game=games.find(g=>g.id===id);
  if(!game||gone.has(id)){gameId='';render();return;}
- if(fresh){gameId=id;contents=null;armed='';chooseKind('update');$('library-note').textContent='';$('content-files').value='';$('content-picked').textContent='';
+ if(fresh){gameId=id;contents=versions=null;armed='';chooseKind('update');$('library-note').textContent='';$('content-files').value='';$('content-picked').textContent='';
   $('save-file').value='';$('save-picked').textContent='';clearSaveError();showSaveHelp(false);$('shaders-file').value='';$('shaders-picked').textContent='';}
  $('game-name').textContent=game.name;$('game-meta').textContent=[game.developer,game.version].filter(Boolean).join(' · ');
  showCover($('game-art'),id);loadContents();render();
@@ -1101,7 +1222,7 @@ function chooseKind(next){
  for(const k of ['update','dlc','save','shaders'])$('kind-'+k).ariaSelected=String(k===kind);
  $('items').hidden=save;$('content-zone').hidden=save;$('content-send').hidden=save;$('save-pane').hidden=kind!=='save';$('shaders-pane').hidden=!shaders;
  if(save)$('content-where').hidden=$('content-where-hint').hidden=true;
- if(!save)$('content-pick').textContent=libraryWords['pick_'+kind];else if(!shaders)saveTree();
+ if(!save)$('content-pick').textContent=libraryWords['pick_'+kind];else if(!shaders){saveTree();loadVersions();}
  renderItems();
 }
 // Nothing deletes or installs while another storage job runs; the server refuses it as well.
@@ -1197,8 +1318,10 @@ function renderLibrary(){
  const game=gameId&&games.find(g=>g.id===gameId);
  $('library-list').hidden=!!game;$('game').hidden=!game;
  const r=state.removal||{};
- if(r.phase==='pending'||r.phase==='running')$('library-note').textContent=r.destination?libraryWords.moving:libraryWords.removing;
+ if(r.phase==='pending'||r.phase==='running')$('library-note').textContent=r.destination==='save'?guardWords.restoring:r.destination?libraryWords.moving:libraryWords.removing;
+ renderGuardian();
  if(!game)return;
+ if(kind==='save')renderVersions();
  const busy=libraryBusy(),content=state.content||{},s=content.phase==='complete'&&!contentRunning?{}:content;
  const install=state.install||{},installing=s.phase==='validating';
  const moveKey=(r.phase==='pending'||r.phase==='running')&&r.destination?r.content:'';
@@ -1235,7 +1358,11 @@ function followLibrary(){
  const r=state.removal||{},s=state.content||{};
  if(removalSerial&&r.serial===removalSerial&&(r.phase==='complete'||r.phase==='failed')){
   removalSerial=0;
-  if(r.phase==='failed'){
+  if(r.destination==='save'){
+   $('library-note').textContent=r.phase==='failed'?'':guardWords.restored;if(r.phase==='failed')saveError(Error(r.error));
+   loadVersions();
+  }
+  else if(r.phase==='failed'){
    $('library-note').textContent='';
    // A move keeps its own words: "content" there means it could not move, not that it could not be deleted.
    $('message').textContent=r.destination&&!['destination','missing','space','interrupted'].includes(r.error)?libraryWords.move_failed:libraryReason(Error(r.error));
@@ -1586,19 +1713,24 @@ $('shaders-send').addEventListener('click',async()=>{
 $('save-help-toggle').addEventListener('click',()=>showSaveHelp($('save-help').hidden,false));
 $('save-error-help').addEventListener('click',()=>showSaveHelp(true,true));
 $('save-file').addEventListener('change',()=>{picked('save-picked','save-file');clearSaveError();});
-$('save-download').addEventListener('click',async()=>{
- if(!gameId||saveDownloading)return;const id=gameId;
- saveDownloading=true;clearSaveError();$('library-note').textContent='';$('message').textContent='';render();
+$('save-download').addEventListener('click',()=>downloadSave('/save',gameId.toUpperCase()+'-save.zip'));
+$('guardian-open').addEventListener('click',()=>{$('guardian-load').hidden=!$('guardian-load').hidden;});
+$('guardian-file').addEventListener('change',chooseBackup);$('guardian-send').addEventListener('click',loadBackup);
+$('guardian-download').addEventListener('click',async()=>{
+ if(saveDownloading)return;saveDownloading=true;$('message').textContent='';$('guardian-note').textContent=guardWords.preparing;render();
  try{
-  saveBlob(await(await api('/api/v1/library/'+id+'/save')).blob(),id.toUpperCase()+'-save.zip');$('library-note').textContent=saveWords.downloaded;
- }catch(error){saveError(error,true);}finally{saveDownloading=false;render();}
+  const answer=await api('/api/v1/saves'),left=Number(answer.headers.get('X-Jadyx-Skipped')||0);
+  saveBlob(await answer.blob(),'Jadyx-saves.zip');
+  $('guardian-note').textContent=guardWords.done+(left?' '+guardWords.skipped.replace('{n}',left):'');
+ }catch(error){const word=error.message==='disk'?'export_disk':error.message;$('guardian-note').textContent='';$('message').textContent=saveWords[word]||libraryReason(error);}
+ finally{saveDownloading=false;render();loadLibrary();}
 });
 $('save-send').addEventListener('click',async()=>{
  if(libraryBusy()||!gameId)return;const file=$('save-file').files[0];clearSaveError();$('library-note').textContent='';$('message').textContent='';
  if(!file){saveError(Error('choose'));return;}
  const problem=await checkSave(file);if(problem){saveError(Error(problem));return;}
  contentRunning=true;stopped=false;rates=[];const target=contentTarget();render();
- try{await sendFile(file,file.name,target);$('library-note').textContent=saveWords.loaded;$('save-file').value='';$('save-picked').textContent='';}
+ try{await sendFile(file,file.name,target);$('library-note').textContent=saveWords.loaded;$('save-file').value='';$('save-picked').textContent='';loadVersions();}
  catch(error){
   saveError(error);
   // A save the console refused is not resumed: it is dropped so the next file can go.

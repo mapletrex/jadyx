@@ -828,7 +828,12 @@ struct NetworkPortal::Impl {
                 for (const auto& game : games)
                     list.push_back({{"id", Hex16(game.program_id)}, {"name", game.name},
                         {"developer", game.developer}, {"version", game.version}, {"removable", game.removable}});
-                Reply(response, 200, {{"revision", revision}, {"games", std::move(list)}});
+                Json answer{{"revision", revision}, {"games", std::move(list)}};
+                if (library.saves_status) {
+                    const auto saves = library.saves_status();
+                    answer["saves"] = {{"saves", saves.saves}, {"pending", saves.pending}, {"downloaded", saves.downloaded}};
+                }
+                Reply(response, 200, answer);
             } catch (...) { Reply(response, 500, {{"error", "library"}}); }
         });
         server->Get("/api/v1/library/([0-9a-f]{16})/cover", [this](const auto& request, auto& response) {
@@ -898,6 +903,59 @@ struct NetworkPortal::Impl {
             response.set_header("Content-Disposition", "attachment; filename=\"" + name + "-save.zip\"");
             response.set_header("Cache-Control", "no-store");
             response.set_content(std::move(zip), "application/zip");
+        });
+        // The versions Save Guardian kept of it: listed, downloaded, or put back as the game's save.
+        server->Get("/api/v1/library/([0-9a-f]{16})/saves", [this](const auto& request, auto& response) {
+            std::uint64_t id{};
+            if (!library.save_versions || !ParseHex16(request.matches[1].str(), id) || !KnownGame(id)) { Reply(response, 404, {{"error", "game"}}); return; }
+            try {
+                auto list = Json::array();
+                for (const auto& version : library.save_versions(id))
+                    list.push_back({{"id", version.id}, {"time", version.time}, {"bytes", version.bytes}, {"mine", version.mine}});
+                Reply(response, 200, {{"versions", std::move(list)}});
+            } catch (...) { Reply(response, 500, {{"error", "disk"}}); }
+        });
+        server->Get("/api/v1/library/([0-9a-f]{16})/saves/([0-9]{1,12}-[0-9a-f]{8}-[0-9a-f]{16})", [this](const auto& request, auto& response) {
+            std::uint64_t id{};
+            const auto game = request.matches[1].str();
+            if (!library.save_version || !ParseHex16(game, id) || !KnownGame(id)) { Reply(response, 404, {{"error", "game"}}); return; }
+            std::string zip, error;
+            try { error = library.save_version(id, request.matches[2].str(), zip); } catch (...) { error = "disk"; }
+            if (!error.empty()) { Reply(response, error == "version" ? 404 : 500, {{"error", error}}); return; }
+            response.set_header("Content-Disposition", "attachment; filename=\"" + game + "-save.zip\"");
+            response.set_header("Cache-Control", "no-store");
+            response.set_content(std::move(zip), "application/zip");
+        });
+        server->Post("/api/v1/library/([0-9a-f]{16})/saves/([0-9]{1,12}-[0-9a-f]{8}-[0-9a-f]{16})/restore", [this](const auto& request, auto& response) {
+            RequestRemoval(request.matches[1].str(), request.matches[2].str(), response, "save");
+        });
+        // Every game's save in one .zip, which the Save tab of each of them takes back. It counts as
+        // downloaded only once the browser has the last byte.
+        server->Get("/api/v1/saves", [this](const auto&, auto& response) {
+            if (!library.saves_export) { Reply(response, 503, {{"error", "unavailable"}}); return; }
+            {
+                std::lock_guard admission_lock{admission};
+                const auto loading = content ? content->Snapshot() : UploadSnapshot{};
+                if (RemovalActive() || (loading.phase == "validating" && loading.tag.starts_with("save:"))) {
+                    Reply(response, 409, {{"error", "busy"}}); return;
+                }
+            }
+            auto saves = std::make_shared<PortalSavesExport>();
+            try { *saves = library.saves_export(); } catch (...) { saves->error = "disk"; }
+            if (!saves->error.empty()) {
+                Reply(response, saves->error == "no_save" ? 404 : saves->error == "save_limit" ? 413 : 500, {{"error", saves->error}}); return;
+            }
+            response.set_header("Content-Disposition", "attachment; filename=\"Jadyx-saves.zip\"");
+            response.set_header("X-Jadyx-Skipped", std::to_string(saves->skipped));
+            response.set_header("Cache-Control", "no-store");
+            const auto size = saves->zip.size();
+            response.set_content_provider(size, "application/zip",
+                [saves](std::size_t offset, std::size_t length, httplib::DataSink& sink) {
+                    return sink.write(saves->zip.data() + offset, std::min<std::size_t>(length, 1 << 20));
+                },
+                [saves](bool complete) {
+                    if (complete && saves->sent) try { saves->sent(); } catch (...) {}
+                });
         });
         server->Delete("/api/v1/library/([0-9a-f]{16})", [this](const auto& request, auto& response) {
             RequestRemoval(request.matches[1].str(), {}, response);

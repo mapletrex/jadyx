@@ -4,6 +4,7 @@
 #include <atomic>
 #include <filesystem>
 #include <string>
+#include <thread>
 #include "jadyx/storage/storage_location.h"
 
 // Included by the native TCP harness. The library view and the jobs it runs are synthetic: this
@@ -18,6 +19,8 @@ void LibraryTests(int port) {
     const std::string game="0100000000010000",item(64,'d');
     std::atomic<std::uint64_t> covers{};
     std::atomic<bool> no_save{};
+    std::atomic<int> sent{};
+    const std::string version="1800000000-0123abcd-0123456789abcdef";
     {
     Jadyx::NetworkPortal portal{fixture/"games"};
     portal.SetLibrary({
@@ -31,6 +34,16 @@ void LibraryTests(int port) {
             zip="PK"; return {};
         },
         .shaders_export=[&](std::uint64_t) { return fixture/"shaders.bin"; },
+        .save_versions=[&](std::uint64_t) { return std::vector<Jadyx::PortalSaveVersion>{{.id=version,.time=1800000000,.bytes=7,.mine=true}}; },
+        .save_version=[&](std::uint64_t,const std::string& id,std::string& zip) -> std::string {
+            if (id!=version) return "version";
+            zip="PKV"; return {};
+        },
+        .saves_status=[&] { return Jadyx::PortalSavesStatus{.saves=2,.pending=sent ? 0u : 1u,.downloaded=0}; },
+        .saves_export=[&] {
+            if (no_save) return Jadyx::PortalSavesExport{.error="no_save"};
+            return Jadyx::PortalSavesExport{.zip=std::string(3000001,'z'),.skipped=1,.sent=[&] { ++sent; }};
+        },
     });
     Check(portal.Start("127.0.0.1",static_cast<unsigned short>(port)),"library listener");
     portal.SetUploadsAvailable(true);
@@ -111,7 +124,42 @@ void LibraryTests(int port) {
     Check(Status(save)==200 && save->body=="PK" && save->get_header_value("Content-Type")=="application/zip" &&
           save->get_header_value("Content-Disposition")=="attachment; filename=\"0100000000010000-save.zip\"","save download");
     Check(refused(client.Get("/api/v1/library/0100000000020000/save",headers),404,"game"),"unknown game has no save");
+
+    // Save Guardian: the versions of a game, and every save at once, counted once it all arrived.
+    const auto saves_url="/api/v1/library/"+game+"/saves";
+    for (const auto& path : {saves_url,saves_url+"/"+version,std::string{"/api/v1/saves"}})
+        Check(Status(client.Get(path))==401,"saves require the session");
+    Check(Status(client.Post(saves_url+"/"+version+"/restore"))==401,"restoring requires the session");
+    const auto kept=client.Get(saves_url,headers);
+    Check(Status(kept)==200 && Json::parse(kept->body).at("versions")==Json::array({{{"id",version},{"time",1800000000},{"bytes",7},{"mine",true}}}),"version listing");
+    Check(refused(client.Get("/api/v1/library/0100000000020000/saves",headers),404,"game"),"unknown game has no versions");
+    const auto kept_zip=client.Get(saves_url+"/"+version,headers);
+    Check(Status(kept_zip)==200 && kept_zip->body=="PKV","version download");
+    Check(refused(client.Get(saves_url+"/1-0123abcd-0123456789abcdef",headers),404,"version"),"a version that is gone");
+    Check(Status(client.Get(saves_url+"/..%2f..%2fkeys",headers))==404,"a path is not a version");
+    const auto pending=[&] { return Json::parse(client.Get("/api/v1/library",headers)->body).at("saves").at("pending").get<int>(); };
+    Check(pending()==1,"a save that is only on the console");
+    {
+        // Cut half way: the player does not have it.
+        httplib::Client cut("127.0.0.1",port);std::size_t got=0;
+        (void)cut.Get("/api/v1/saves",headers,[&](const char*,std::size_t n) { got+=n; return got<100000; });
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds{300});
+    const bool whole_only=pending()==1;
+    const auto all=client.Get("/api/v1/saves",headers);
+    Check(Status(all)==200 && all->body==std::string(3000001,'z') && all->get_header_value("X-Jadyx-Skipped")=="1","every save in one file");
+    for (int i=0;i<50 && !sent;++i) std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    Check(pending()==0,"downloaded once it all arrived");
+    Check(whole_only,"a download that was cut does not count");
+    Check(Status(client.Post(saves_url+"/x/restore",headers))==404,"restore checks the version's form");
+    const auto restore=client.Post(saves_url+"/"+version+"/restore",headers);
+    Check(Status(restore)==202 && Json::parse(restore->body).at("removal").at("destination")=="save","restore queued");
+    Check(refused(client.Get("/api/v1/saves",headers),409,"busy"),"no download while a save is being replaced");
+    Check(portal.RunRemoval([&](const Jadyx::PortalRemoval& job) {
+        return job.application==application && job.content==version && job.destination=="save" ? std::string{} : std::string{"disk"};
+    }).empty(),"restore runs");
     no_save=true;
+    Check(refused(client.Get("/api/v1/saves",headers),404,"no_save"),"no saves at all");
     Check(refused(client.Get("/api/v1/library/"+game+"/save",headers),404,"no_save"),"a game never saved");
 
     // A shader list goes in as one .bin and comes back byte for byte, longer than one send chunk.
@@ -181,5 +229,5 @@ void LibraryTests(int port) {
     portal.Stop();
     }
     std::error_code ignored;fs::remove_all(fixture,ignored);
-    std::puts("PASS: library listing/cover/content views, update/save upload kind+game admission, save and shader list download, queued deletions and moves with their destination, upload exclusion (synthetic view)");
+    std::puts("PASS: library listing/cover/content views, update/save upload kind+game admission, save, save version and shader list download, queued deletions and moves with their destination, upload exclusion (synthetic view)");
 }
