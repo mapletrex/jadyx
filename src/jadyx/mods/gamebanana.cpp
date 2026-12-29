@@ -98,6 +98,13 @@ bool IsHex(std::string_view text) {
     });
 }
 
+/// "filecache31": nothing else may become a host name.
+bool IsFileServer(std::string_view name) {
+    constexpr std::string_view prefix = "filecache";
+    return name.starts_with(prefix) && name.size() > prefix.size() && name.size() <= prefix.size() + 4 &&
+           std::all_of(name.begin() + prefix.size(), name.end(), [](char c) { return c >= '0' && c <= '9'; });
+}
+
 ModFile File(const json& item) {
     ModFile file;
     file.id = Int(item, "_idRow");
@@ -271,6 +278,44 @@ std::string ModDetailUrl(std::int64_t mod) {
 
 std::string ModFilesUrl(std::int64_t mod) {
     return std::string{Api} + "Mod/" + std::to_string(mod) + "?_csvProperties=_idRow,_aFiles,_tsDateModified";
+}
+
+std::string FileServersUrl() {
+    return std::string{Api} + "Util/Fileservers?_nPage=1";
+}
+
+std::vector<std::string> ParseFileServers(std::string_view text) {
+    const json root = Parse(text);
+    const auto* records = root.is_object() ? Array(root, "_aRecords") : nullptr;
+    if (!records) return {};
+    std::vector<std::pair<std::int64_t, std::string>> servers;
+    for (const auto& item : *records) {
+        if (!item.is_object() || Str(item, "_sState") != "up") continue;
+        auto name = Str(item, "_sDomain");
+        if (!IsFileServer(name)) continue;
+        const auto* stats = Object(item, "_aStats");
+        const auto* recent = stats ? Object(*stats, "_a10min") : nullptr;
+        servers.emplace_back(recent ? Int(*recent, "_fRate") : 0, std::move(name));
+    }
+    std::stable_sort(servers.begin(), servers.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    std::vector<std::string> names;
+    for (auto& server : servers) names.push_back(std::move(server.second));
+    return names;
+}
+
+std::vector<std::string> FileMirrors(std::string_view sent_to, const std::vector<std::string>& servers) {
+    constexpr std::string_view scheme = "https://", domain = ".gamebanana.com/";
+    if (!sent_to.starts_with(scheme)) return {};
+    const auto rest = sent_to.substr(scheme.size());
+    const auto end = rest.find(domain);
+    // "files" is their common front: the same paths.
+    if (end == std::string_view::npos || (!IsFileServer(rest.substr(0, end)) && rest.substr(0, end) != "files")) return {};
+    std::vector<std::string> urls{std::string{sent_to}};
+    for (const auto& name : servers) {
+        if (name != rest.substr(0, end) && IsFileServer(name))
+            urls.push_back(std::string{scheme} + name + std::string{rest.substr(end)});
+    }
+    return urls;
 }
 
 std::optional<std::vector<Game>> ParseGames(std::string_view text) {

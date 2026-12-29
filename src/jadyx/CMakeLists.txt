@@ -237,6 +237,8 @@ add_executable(jadyx WIN32
     mods/mod_thumbnails.cpp
     mods/mod_thumbnails.h
     network/http.cpp
+    network/mirror_download.cpp
+    network/mirror_download.h
     network/icmp_echo.cpp
     network/icmp_echo.h
     network/nextendo/api_types.cpp

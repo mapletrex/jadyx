@@ -12,6 +12,7 @@ $command=@('@echo off',('call "'+$gateVs+'\VC\Auxiliary\Build\vcvarsall.bat" x64
 foreach($name in 'policy','http','service','e2e'){
     $extra=if($name -ne 'http'){'src/jadyx/updates/update_policy.cpp'}else{''}
     if($name -in @('service','e2e')){$extra+=' src/jadyx/updates/package_deployment.cpp src/jadyx/updates/package_validation.cpp src/jadyx/updates/update_storage.cpp'}
+    if($name -in @('http','e2e')){$extra+=' src/jadyx/network/mirror_download.cpp'}
     $libraries=if($name -in @('service','e2e')){'build-uwp/externals/libarchive/archive_read.lib build-uwp/_deps/xz-build/lzma.lib build-uwp/_deps/zlib-build/zs.lib build-uwp/_deps/zstd-build/lib/zstd_static.lib'}else{''}
     $command+="cl /nologo /O2 /EHsc /std:c++20 /utf-8 /MD /DNOMINMAX /DWIN32_LEAN_AND_MEAN /DLIBARCHIVE_STATIC $includes tools/xbox/tests/updater-$name.cpp $extra /Fe:build-uwp/test-results/updater/$name.exe /Fo:build-uwp/test-results/updater/ /link build-uwp/_deps/openssl-build/libcrypto.lib WindowsApp.lib user32.lib $libraries"
     $command+='if errorlevel 1 exit /b 1'

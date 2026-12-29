@@ -7,7 +7,9 @@
 #include <thread>
 
 #include "common/logging.h"
+#include "jadyx/mods/gamebanana.h"
 #include "jadyx/mods/mod_web.h"
+#include "jadyx/network/mirror_download.h"
 
 namespace Jadyx::Mods {
 namespace {
@@ -20,6 +22,10 @@ constexpr std::uint64_t SpaceMargin = 256ull << 20;
 constexpr std::uint64_t MaxArchive = 8ull << 30;
 /// Tries after the first when the connection drops, waiting 2, 4 and 8 s before each.
 constexpr int Retries = 3;
+/// From here several servers are worth their extra requests.
+constexpr std::uint64_t MirrorsFrom = 8ull << 20;
+/// GameBanana's list of file servers is asked for again after this many minutes.
+constexpr int ServersMinutes = 10;
 
 ModError FromDownload(Web::DownloadError error) {
     switch (error) {
@@ -149,12 +155,42 @@ void ModDownloads::Run(DownloadRequest request, std::stop_token stop) {
         const std::uint64_t limit = std::min(MaxArchive, free - SpaceMargin + have);
         std::string detail;
         auto result = Web::DownloadError::None;
+        // GameBanana's servers differ a lot in speed: use several for all but small files. When
+        // that fails twice, or the file comes out wrong, it is one connection as before.
+        int mirrored = request.source.kind == SourceKind::GameBanana && request.sha256.empty() &&
+                               !request.md5.empty() && request.size >= MirrorsFrom && request.size <= limit
+                           ? 2
+                           : 0;
+        const auto mirrors = [&](const std::string& sent_to) {
+            const auto list = Web::GetCached(GameBanana::FileServersUrl(), folder.parent_path() / "gb-servers.json",
+                                             ServersMinutes, local.get_token());
+            return GameBanana::FileMirrors(sent_to, list ? GameBanana::ParseFileServers(*list)
+                                                         : std::vector<std::string>{});
+        };
         for (int attempt = 0; attempt <= Retries; ++attempt) {
             if (attempt > 0) {
                 LOG_INFO(Frontend, "Mods: {} retry {} after: {}", request.key, attempt, detail);
                 if (!Wait(1 << attempt, local.get_token())) {
                     result = Web::DownloadError::Cancelled;
                     break;
+                }
+            }
+            if (mirrored > 0) {
+                Web::MirrorReport report;
+                const auto got = Web::DownloadMirrored(request.url, part, request.md5, request.size, mirrors,
+                                                       local.get_token(), progress, detail, report);
+                if (got)
+                    LOG_INFO(Frontend, "Mods: {} from {} servers, {} slow connections moved, best {} KB/s from {}",
+                             request.key, report.tried, report.switched, report.speed / 1024, report.best);
+                mirrored = got ? mirrored - 1 : 0;
+                if (got) {
+                    result = *got;
+                    if (result == Web::DownloadError::Checksum) {
+                        mirrored = 0;
+                        result = Web::DownloadError::Network; // Once more, from one server.
+                    }
+                    if (result != Web::DownloadError::Network || local.stop_requested()) break;
+                    continue;
                 }
             }
             if (request.sha256.empty())

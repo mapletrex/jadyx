@@ -93,7 +93,34 @@ constexpr std::string_view CnxIndex = R"({
 
 } // namespace
 
+/// File servers: only running ones with a proper name, the busiest first; the same path on each.
+void FileServers() {
+    const auto servers = GameBanana::ParseFileServers(R"({"_aRecords": [
+        {"_idRow": 1, "_sDomain": "filecache31", "_sState": "up", "_aStats": {"_a10min": {"_fRate": 1383669}}},
+        {"_idRow": 2, "_sDomain": "filecache53", "_sState": "up", "_aStats": {"_a10min": {"_fRate": 2881669.5}}},
+        {"_idRow": 3, "_sDomain": "filecache38", "_sState": "down", "_aStats": {"_a10min": {"_fRate": 9999999}}},
+        {"_idRow": 4, "_sDomain": "filecache25", "_sState": "terminated"},
+        {"_idRow": 5, "_sDomain": "filecache20", "_sState": "up"},
+        {"_idRow": 6, "_sDomain": "evil.example/", "_sState": "up"},
+        {"_idRow": 7, "_sDomain": "filecache", "_sState": "up"}
+    ]})");
+    Check(servers == std::vector<std::string>{"filecache53", "filecache31", "filecache20"}, "file servers");
+    Check(GameBanana::ParseFileServers("[]").empty() && GameBanana::ParseFileServers("oops").empty(), "no file servers");
+
+    const auto urls = GameBanana::FileMirrors("https://filecache31.gamebanana.com/mods/a_b1.zip?x=1", servers);
+    Check(urls == std::vector<std::string>{"https://filecache31.gamebanana.com/mods/a_b1.zip?x=1",
+                                           "https://filecache53.gamebanana.com/mods/a_b1.zip?x=1",
+                                           "https://filecache20.gamebanana.com/mods/a_b1.zip?x=1"}, "mirrors");
+    Check(GameBanana::FileMirrors("https://filecache31.gamebanana.com/mods/a.zip", {}).size() == 1, "one mirror");
+    Check(GameBanana::FileMirrors("https://files.gamebanana.com/mods/a.zip", servers).size() == 4, "the common front");
+    for (const char* other : {"http://filecache31.gamebanana.com/a.zip", "https://gamebanana.com/dl/1",
+                              "https://images.gamebanana.com/a.zip", "https://filecache31.gamebanana.com.evil.example/a",
+                              "https://evil.example/filecache31.gamebanana.com/a", "https://filecache31x.gamebanana.com/a", ""})
+        Check(GameBanana::FileMirrors(other, servers).empty(), other);
+}
+
 int main() {
+    FileServers();
     namespace GB = GameBanana;
     // URLs.
     Check(GB::PercentEncode("a b&ñ") == "a%20b%26%C3%B1", "percent encoding");

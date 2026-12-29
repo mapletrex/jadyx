@@ -21,6 +21,8 @@
 
 namespace Jadyx::Http {
 
+struct MirrorReport; // mirror_download.h
+
 /// LocalCache\mods: what the store downloads (pictures, archives, the CNX index). Clearing it
 /// loses nothing a page cannot download again.
 std::filesystem::path CacheFolder();
@@ -51,6 +53,20 @@ using DownloadProgress = std::function<void(std::uint64_t done, std::uint64_t to
 DownloadError Download(const std::string& url, const std::filesystem::path& part,
                        const std::string& md5, std::uint64_t max_bytes, std::stop_token stop,
                        const DownloadProgress& progress, std::string& detail);
+
+/// The URLs of a file on every server that may hold it, the given one first; empty when the URL a
+/// download was sent to is not one of a known set of servers.
+using MirrorUrls = std::function<std::vector<std::string>(const std::string& sent_to)>;
+
+/// Download over a few connections and several servers (mirror_download.h), for a file whose
+/// `size` and `md5` are known. It resumes the same `part` and leaves the same one behind. nullopt
+/// when the site does not allow it (no ranges, another size, no known servers): use Download.
+/// `report` says what the servers gave.
+std::optional<DownloadError> DownloadMirrored(const std::string& url, const std::filesystem::path& part,
+                                              const std::string& md5, std::uint64_t size,
+                                              const MirrorUrls& mirrors, std::stop_token stop,
+                                              const DownloadProgress& progress, std::string& detail,
+                                              MirrorReport& report);
 
 // Strict bounded GET with ETag. A failed request never masquerades as a fresh cached check.
 struct Response {

@@ -900,6 +900,12 @@ Tercera pestaña, *Explorar*, entre *Instalados* y *Archivos*:
   - Escribe a `LocalCache\mods\downloads\<fuente>-<id>.part` y **reanuda con `Range`** tras
     perder la conexión o cerrar la página.
   - Hasta 3 reintentos con espera de 2, 4 y 8 s.
+  - **Varios servidores** (`network/mirror_download.cpp`, desde 8 MiB y con MD5): GameBanana manda cada
+    descarga a uno de sus `filecacheNN`, y sus velocidades cambian mucho (de 100 KB/s a 10 MB/s para el
+    mismo archivo). Hasta 4 conexiones bajan trozos de 4 MiB, las primeras de servidores distintos
+    (`Util/Fileservers`, en caché 10 min); la que resulta lenta deja su trozo a uno mejor. Los trozos se
+    escriben en orden: el `.part` es siempre un principio del archivo, como antes, y se reanuda igual.
+    Un 429/503 baja a una conexión; sin rangos, con otro tamaño o tras dos fallos, se baja por una sola.
   - Comprueba el **MD5** del sitio (OpenSSL EVP) sobre el archivo entero; si no coincide, lo borra.
   - Espacio comprobado antes, tope de 8 GiB, velocidad y porcentaje en el pie y en la pestaña.
   - Al terminar se instala con el mismo flujo que un archivo local. Si trae variantes, se pide
@@ -926,7 +932,8 @@ Mandos en *Explorar*: cruceta en la cuadrícula, **A** ficha, **X** buscar, **Y*
 buscar, fuente, juego en GameBanana, cancelar descargas). En el teclado: **A** escribe, **X**
 borra, **Y** espacio, **Menú** o **RB** termina, **LB** mayúsculas, **B** cancela.
 
-Pruebas nuevas: `gamebanana-parse` (respuestas reales de la API y del índice CNX, recortadas),
+Pruebas nuevas: `run-mod-download-gates.ps1` (`mirror-download` con servidores simulados, `mods-http` con
+WinRT real contra servidores locales; `-Live` baja un mod de GameBanana), `gamebanana-parse` (respuestas reales de la API y del índice CNX, recortadas),
 `mods-page` (cuadrícula, ficha, opciones, teclado, juego, reintento), `mod-installer` (`Replace`),
 `mod-layout` (`<TID>/romfs` propio y ajeno), `system-settings` (fila de adultos).
 

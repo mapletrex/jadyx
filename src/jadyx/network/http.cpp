@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "jadyx/network/http.h"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <condition_variable>
+#include <cstring>
 #include <fstream>
 #include <map>
 #include <memory>
@@ -21,6 +23,7 @@
 #include <winrt/Windows.Web.Http.h>
 
 #include "common/logging.h"
+#include "jadyx/network/mirror_download.h"
 #include "jadyx/storage/atomic_file.h"
 
 namespace Jadyx::Http {
@@ -34,12 +37,15 @@ using winrt::Windows::Storage::Streams::InputStreamOptions;
 /// How long one step (the answer's headers, a piece of the body) may take before it counts as a
 /// dropped connection. A download that stalls this long resumes on its next try.
 constexpr auto Patience = std::chrono::seconds{20};
+/// The same for one connection of several: another server can take over its piece.
+constexpr auto MirrorPatience = std::chrono::seconds{6};
 
 /// Waits for `operation`; false when it failed, the stop token fired or it took too long.
 /// An operation takes one Completed handler only (wait_for sets one too, so it cannot be called
 /// again): the handler is set once and the wait polls it for the stop token.
 template <typename Operation>
-bool Await(const Operation& operation, std::stop_token stop) {
+bool Await(const Operation& operation, std::stop_token stop,
+           std::chrono::seconds patience = Patience) {
     struct Signal {
         std::mutex mutex;
         std::condition_variable done_cv;
@@ -53,7 +59,7 @@ bool Await(const Operation& operation, std::stop_token stop) {
         }
         signal->done_cv.notify_all();
     });
-    const auto until = std::chrono::steady_clock::now() + Patience;
+    const auto until = std::chrono::steady_clock::now() + patience;
     std::unique_lock lock{signal->mutex};
     while (!signal->done) {
         if (stop.stop_requested() || std::chrono::steady_clock::now() >= until) {
@@ -347,6 +353,177 @@ DownloadError Download(const std::string& url, const fs::path& part, const std::
         detail = winrt::to_string(error.message());
         return stopped();
     }
+}
+
+namespace {
+/// The body of a range answer. Reads what has arrived, like Download.
+class WebRangeStream final : public RangeStream {
+public:
+    WebRangeStream(HttpClient client_, HttpResponseMessage response_,
+                   winrt::Windows::Storage::Streams::IInputStream stream_)
+        : client{std::move(client_)}, response{std::move(response_)}, stream{std::move(stream_)} {}
+    ~WebRangeStream() override {
+        try {
+            // Closing drops the connection when a server is left in the middle of a piece.
+            stream.Close();
+            response.Close();
+            client.Close();
+        } catch (const winrt::hresult_error&) {
+        }
+    }
+    std::int64_t Read(char* out, std::size_t size, std::stop_token stop) override {
+        try {
+            const auto wanted = static_cast<std::uint32_t>(std::min<std::size_t>(size, buffer.Capacity()));
+            const auto read = stream.ReadAsync(buffer, wanted, InputStreamOptions::Partial);
+            if (!Await(read, stop, MirrorPatience)) return -1;
+            const auto chunk = read.GetResults();
+            const auto length = std::min(chunk.Length(), wanted);
+            std::memcpy(out, chunk.data(), length);
+            return length;
+        } catch (const winrt::hresult_error&) {
+            return -1;
+        }
+    }
+
+private:
+    HttpClient client;
+    HttpResponseMessage response;
+    winrt::Windows::Storage::Streams::IInputStream stream;
+    Buffer buffer{256u << 10};
+};
+
+/// "Range: bytes=first-last", and the answer once its headers are here; null without one.
+HttpResponseMessage SendRange(const HttpClient& client, const std::string& url, std::uint64_t first,
+                              std::uint64_t last, std::stop_token stop, std::chrono::seconds patience) {
+    HttpRequestMessage request{HttpMethod::Get(), winrt::Windows::Foundation::Uri{winrt::to_hstring(url)}};
+    request.Headers().TryAppendWithoutValidation(
+        L"Range", L"bytes=" + std::to_wstring(first) + L"-" + std::to_wstring(last));
+    const auto send = client.SendRequestAsync(request, HttpCompletionOption::ResponseHeadersRead);
+    return Await(send, stop, patience) ? send.GetResults() : HttpResponseMessage{nullptr};
+}
+
+/// Whether a 206 says which bytes of how many it holds.
+bool ReadContentRange(const HttpResponseMessage& response, std::uint64_t& first, std::uint64_t& total) {
+    const auto range = response.Content().Headers().ContentRange();
+    if (!range || !range.FirstBytePosition() || !range.Length()) return false;
+    first = range.FirstBytePosition().Value();
+    total = range.Length().Value();
+    return true;
+}
+
+class WebRangeTransport final : public RangeTransport {
+public:
+    RangeAnswer Open(const std::string& url, std::uint64_t first, std::uint64_t last,
+                     std::stop_token stop) override {
+        RangeAnswer answer;
+        try {
+            Filters::HttpBaseProtocolFilter filter;
+            filter.AllowAutoRedirect(false); // These URLs name their server already.
+            filter.AllowUI(false);
+            filter.CacheControl().ReadBehavior(Filters::HttpCacheReadBehavior::NoCache);
+            filter.CacheControl().WriteBehavior(Filters::HttpCacheWriteBehavior::NoCache);
+            // HTTP/2 would put the pieces of one server on one connection.
+            filter.MaxVersion(HttpVersion::Http11);
+            HttpClient client{filter};
+            client.DefaultRequestHeaders().UserAgent().TryParseAdd(L"Jadyx-mods/1.0");
+            const auto response = SendRange(client, url, first, last, stop, MirrorPatience);
+            if (!response) return answer;
+            const auto status = static_cast<int>(response.StatusCode());
+            if (response.StatusCode() == HttpStatusCode::PartialContent) {
+                if (!ReadContentRange(response, answer.first, answer.total)) {
+                    answer.status = status;
+                    return answer;
+                }
+                const auto open = response.Content().ReadAsInputStreamAsync();
+                if (!Await(open, stop, MirrorPatience)) return {};
+                answer.stream = std::make_unique<WebRangeStream>(client, response, open.GetResults());
+            }
+            answer.status = status;
+        } catch (const winrt::hresult_error&) {
+            return {};
+        }
+        return answer;
+    }
+    void EnterThread() override { winrt::init_apartment(winrt::apartment_type::multi_threaded); }
+    void LeaveThread() override { winrt::uninit_apartment(); }
+};
+} // namespace
+
+std::optional<DownloadError> DownloadMirrored(const std::string& url, const fs::path& part,
+                                              const std::string& md5, std::uint64_t size,
+                                              const MirrorUrls& mirrors, std::stop_token stop,
+                                              const DownloadProgress& progress, std::string& detail,
+                                              MirrorReport& report) {
+    if (md5.empty() || size == 0 || !mirrors) return std::nullopt;
+    std::error_code ec;
+    fs::create_directories(part.parent_path(), ec);
+    std::uint64_t have = fs::exists(part, ec) ? fs::file_size(part, ec) : 0;
+    if (ec || have >= size) return std::nullopt;
+    std::vector<std::string> urls;
+    try {
+        // One byte tells the server the site picked, the size and whether it gives ranges.
+        const auto client = MakeClient();
+        const auto response = SendRange(client, url, have, have, stop, Patience);
+        if (stop.stop_requested()) return DownloadError::Cancelled;
+        std::uint64_t first = 0, total = 0;
+        if (!response || response.StatusCode() != HttpStatusCode::PartialContent ||
+            !ReadContentRange(response, first, total) || first != have || total != size)
+            return std::nullopt;
+        // After a redirect the answer's request is the last one sent.
+        urls = mirrors(winrt::to_string(response.RequestMessage().RequestUri().AbsoluteUri()));
+        response.Close();
+    } catch (const winrt::hresult_error&) {
+        return std::nullopt;
+    }
+    if (urls.empty()) return std::nullopt;
+
+    Md5 hash;
+    if (have > 0 && !HashFile(part, hash, stop))
+        return stop.stop_requested() ? std::optional{DownloadError::Cancelled} : std::nullopt;
+    std::ofstream out{part, std::ios::binary | (have > 0 ? std::ios::app : std::ios::trunc)};
+    if (!out) {
+        detail = "cannot write " + Text(part);
+        return DownloadError::Write;
+    }
+    const auto sink = [&](const char* data, std::size_t length) {
+        if (!out.write(data, static_cast<std::streamsize>(length))) return false;
+        hash.Add(data, length);
+        have += length;
+        return true;
+    };
+    // Going on with one connection starts from what is on disk: what was shown does not go back.
+    std::uint64_t shown = have;
+    const auto arrived = [&](std::uint64_t done) {
+        shown = std::max(shown, done);
+        if (progress) progress(shown, size);
+    };
+    WebRangeTransport transport;
+    auto result = DownloadFromMirrors(transport, urls, have, size, sink, stop, arrived, report);
+    if (result == MirrorResult::Busy) {
+        // Asked for fewer requests: one connection, to the server that did best so far.
+        MirrorOptions single;
+        single.connections = 1;
+        const auto best = std::vector<std::string>{report.best.empty() ? urls.front() : report.best};
+        result = DownloadFromMirrors(transport, best, have, size, sink, stop, arrived, report, single);
+    }
+    out.close();
+    switch (result) {
+    case MirrorResult::Done: break;
+    case MirrorResult::Cancelled: return DownloadError::Cancelled;
+    case MirrorResult::Write: detail = "cannot write " + Text(part); return DownloadError::Write;
+    case MirrorResult::Busy:
+    case MirrorResult::Network: detail = "servers gave up at " + std::to_string(have); return DownloadError::Network;
+    }
+    if (!out) {
+        detail = "cannot write " + Text(part);
+        return DownloadError::Write;
+    }
+    if (const auto got = hash.Hex(); got != md5) {
+        detail = "md5 " + got + " instead of " + md5;
+        fs::remove(part, ec);
+        return DownloadError::Checksum;
+    }
+    return DownloadError::None;
 }
 
 namespace {

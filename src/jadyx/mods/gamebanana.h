@@ -118,6 +118,14 @@ std::int64_t NewestFile(const std::vector<ModFile>& files);
 /// cut to `max_bytes` on a character boundary.
 std::string HtmlToText(std::string_view html, std::size_t max_bytes);
 
+/// The servers GameBanana's files are on. It sends each download to one of them, and their speeds
+/// differ a hundredfold from one hour to the next.
+std::string FileServersUrl();
+/// Their names ("filecache31"), only those that are up, the ones sending the most first.
+std::vector<std::string> ParseFileServers(std::string_view json);
+/// The same file on each of `servers`, `sent_to` first; empty when `sent_to` is not on one.
+std::vector<std::string> FileMirrors(std::string_view sent_to, const std::vector<std::string>& servers);
+
 /// `text` (UTF-8) for a URL query.
 std::string PercentEncode(std::string_view text);
 
