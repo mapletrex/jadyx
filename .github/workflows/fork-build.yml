@@ -19,9 +19,10 @@ on:
 permissions:
   contents: read
 
+# A newer push replaces the build it makes pointless; what was compiled so far stays in the cache.
 concurrency:
   group: fork-build
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 env:
   FORK_VERSION: "0.4.5.1"
