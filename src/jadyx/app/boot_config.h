@@ -438,9 +438,11 @@ struct BootConfig {
     bool astc_fresh{};
     /// Played by hand ("play=1"): runs until the app is closed, without frame dumps or draw trace.
     bool play{};
-    /// Every minute of play, the process heaps and the memory map ("memory_audit=0" turns it off):
+    /// Every minute of play, the process heaps and the memory map ("memory_audit=1"), off by default:
+    /// a walk of a 500 MiB heap blocks every thread that needs more than a small block for 45-100 ms
+    /// (measured on a PC), and the census reads all of the guest's memory:
     /// what the commit no owner accounts for is made of. Walking the heaps locks them for a moment.
-    bool memory_audit{true};
+    bool memory_audit{false};
     bool pool_trim{true};
     bool host_trim{true};
     /// Permafrost: cold guest memory written to LocalState/jadyx/permafrost.bin when the app runs short

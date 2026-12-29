@@ -70,6 +70,41 @@ struct PipelineResidencyPolicy {
     }
 };
 
+/// Whether the background prewarm may go on under PLENTY_FREE. It stops there because eviction
+/// starts there, but once the probe below finds that releasing PSOs frees nothing, eviction only
+/// happens in an emergency and the two no longer undo each other: what is left dormant would be
+/// compiled in the middle of play, some 50 ms each. It goes on down to MIN_FREE, for as long as the
+/// commit the ledger does not track has not grown by MAX_GROWTH since it began here: were these
+/// PSOs to cost memory after all, or anything else to grow, it ends for the session.
+class TightPrewarmPolicy {
+public:
+    static constexpr std::uint64_t MIN_FREE = 768 * MemoryGuardPolicy::MiB;
+    static constexpr std::uint64_t MAX_GROWTH = 96 * MemoryGuardPolicy::MiB;
+
+    /// `releases_nothing`: the probe's verdict is DoesNotPay. `failed`: a PSO ran out of memory.
+    [[nodiscard]] bool May(std::uint64_t used, std::uint64_t limit, std::uint64_t untracked,
+                           bool untracked_known, bool releases_nothing, bool failed) noexcept {
+        if (ended || !releases_nothing || !untracked_known || limit == 0) {
+            return false;
+        }
+        if (!began) {
+            began = true;
+            lowest = untracked;
+        }
+        lowest = untracked < lowest ? untracked : lowest;
+        if (failed || untracked - lowest > MAX_GROWTH) {
+            ended = true;
+            return false;
+        }
+        return used < limit && limit - used > MIN_FREE;
+    }
+
+private:
+    std::uint64_t lowest{};
+    bool began{};
+    bool ended{};
+};
+
 /// Whether releasing idle PSOs under memory pressure gives commit back, measured on the first
 /// releases: a few hundred are released, eviction pauses until their fences retire, and the drop
 /// in the commit the ledger does not track (DXIL and bookkeeping are tracked) is split among them.

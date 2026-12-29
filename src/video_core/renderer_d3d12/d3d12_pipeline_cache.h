@@ -198,7 +198,8 @@ private:
     void SaveHotPipelines();
 
     /// GPU thread, once a frame: queues the next dormant PSO on the prewarm thread, one at a time,
-    /// while memory is plentiful (PipelineResidencyPolicy::MayPrewarm).
+    /// while memory is plentiful (PipelineResidencyPolicy::MayPrewarm) or PSOs prove to cost none
+    /// (TightPrewarmPolicy).
     void TickPrewarm(const CacheMemorySnapshot& snapshot);
 
     /// Logs each preparation stage's distribution and the waits by cause, totals so far.
@@ -304,6 +305,7 @@ private:
     u64 pipelines_woken{};
     /// Whether releasing PSOs under pressure frees commit, measured on the first releases.
     PipelineReleaseProbe release_probe;
+    TightPrewarmPolicy tight_prewarm;
     /// Disk-cache pipelines left dormant at boot, most likely to be drawn first.
     std::vector<GraphicsPipeline*> prewarm_order;
     size_t prewarm_cursor{};

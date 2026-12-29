@@ -3,9 +3,11 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <functional>
 #include <memory>
+#include <thread>
 
 #include "common/common_types.h"
 #include "core/arm/dynarmic/jit_prewarm_profile.h"
@@ -102,13 +104,20 @@ public:
     /// Merges what this session learned and replaces the file atomically. The guest must be
     /// stopped; reads no guest memory, so it is safe while the process is torn down.
     void Save();
+    /// Once every core is warm: frees what only the warm pass needed (Profile::Settle).
+    void Settle();
 
 private:
+    /// What was learned goes to the file while the game runs, on a thread of its own: a game closed
+    /// from the console's menu, or that crashed, never gets to Save, and stuttered again on all of it.
+    void SaveUnsaved();
     Owner(Profile profile, std::unique_ptr<Target> target);
     void AttachObserver();
 
     Profile profile;
     std::unique_ptr<Target> target;
+    std::atomic<bool> writing{};
+    std::jthread writer; ///< Last: joined before the rest goes.
 };
 
 } // namespace Core::JitPrewarm

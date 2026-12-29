@@ -1095,9 +1095,19 @@ void PipelineCache::TickResidency(const CacheMemorySnapshot& snapshot, Scheduler
 
 void PipelineCache::TickPrewarm(const CacheMemorySnapshot& snapshot) {
     if (prewarm_cursor >= prewarm_order.size() || (prewarm_last && !prewarm_last->IsBuilt()) ||
-        !pipeline_prewarm.load(std::memory_order_relaxed) ||
-        !PipelineResidencyPolicy::MayPrewarm(snapshot.app_used, snapshot.app_limit)) {
+        !pipeline_prewarm.load(std::memory_order_relaxed)) {
         return;
+    }
+    if (!PipelineResidencyPolicy::MayPrewarm(snapshot.app_used, snapshot.app_limit)) {
+        const u64 ledger = Common::MemoryLedgerCommittedBytes();
+        if (!tight_prewarm.May(snapshot.app_used, snapshot.app_limit,
+                               snapshot.app_used > ledger ? snapshot.app_used - ledger : 0,
+                               snapshot.app_limit != 0,
+                               release_probe.GetVerdict() ==
+                                   PipelineReleaseProbe::Verdict::DoesNotPay,
+                               seen_oom_events != 0)) {
+            return;
+        }
     }
     const auto now = std::chrono::steady_clock::now();
     if (prewarm_last && !prewarm_pacer.Rested(now)) {

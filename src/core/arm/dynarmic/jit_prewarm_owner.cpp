@@ -6,6 +6,7 @@
 #include <chrono>
 #include <exception>
 #include <fstream>
+#include <mutex>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -15,12 +16,14 @@
 #include "common/fs/path_util.h"
 #include "common/logging.h"
 #include "common/settings.h"
+#include "common/thread.h"
 #include "core/arm/arm_interface.h"
 #include "core/arm/dynarmic/jit_prewarm_owner.h"
 #include "core/arm/jit_prewarm.h"
 #include "core/core.h"
 #include "core/hardware_properties.h"
 #include "core/hle/kernel/k_process.h"
+#include "dynarmic/interface/jit_profile.h"
 
 namespace Core {
 
@@ -62,6 +65,14 @@ void ConfigureApplicationPrewarm(System& system, bool warm,
         // Owners keep their own reference; nothing else may register into it now.
         JitPrewarm::application_catalog.reset();
     }
+    // However this ends, the cores drop what only the warm pass needed.
+    const struct SettleOwners {
+        decltype(owners)& all;
+        ~SettleOwners() {
+            for (auto* const owner : all)
+                if (owner) owner->Settle();
+        }
+    } settle{owners};
     if (!warm) return;
     std::array<std::size_t, Hardware::NUM_CPU_CORES> sizes{};
     for (std::size_t core = 0; core < owners.size(); ++core) {
@@ -179,7 +190,43 @@ Owner::~Owner() {
 }
 
 void Owner::AttachObserver() {
-    target->SetBlockObserver([this](const Dynarmic::BlockProfile& block) { profile.Observe(block); });
+    target->SetBlockObserver([this](const Dynarmic::BlockProfile& block) {
+        profile.Observe(block);
+        SaveUnsaved();
+    });
+}
+
+void Owner::Settle() {
+    // The statistics of why a block was compiled need all of it.
+    if (!Dynarmic::JitProfile::enabled.load(std::memory_order_relaxed)) profile.Settle();
+}
+
+void Owner::SaveUnsaved() {
+    if (writing.load(std::memory_order_acquire)) return;
+    try {
+        auto recent = profile.TakeUnsaved(std::chrono::steady_clock::now());
+        if (recent.empty()) return;
+        writing.store(true, std::memory_order_relaxed);
+        writer = std::jthread([this, recent = std::move(recent)] {
+            Common::SetCurrentThreadName("JitProfileSave");
+            Common::SetCurrentThreadPriority(Common::ThreadPriority::Low);
+            // One core at a time: each holds its whole profile meanwhile, some 10 MiB.
+            static std::mutex one;
+            std::lock_guard lock{one};
+            try {
+                std::vector<Record> records;
+                const auto& p = profile; // Only what never changes after Create.
+                const auto error = MergeIntoFile(p.path, *p.layout, p.title, p.build, p.core, records, recent);
+                if (!error.empty()) LOG_WARNING(Core, "JIT profile {} core {}: {}", p.layout->name, p.core, error);
+            } catch (const std::exception& e) {
+                LOG_WARNING(Core, "JIT profile: not saved while playing: {}", e.what());
+            }
+            writing.store(false, std::memory_order_release);
+        });
+    } catch (const std::exception& e) {
+        writing.store(false, std::memory_order_release);
+        LOG_WARNING(Core, "JIT profile: not saved while playing: {}", e.what());
+    }
 }
 
 std::size_t Owner::PrepareCandidates() {
@@ -254,6 +301,7 @@ void Owner::Warm(const Progress& progress, std::size_t code_budget) {
 }
 
 void Owner::Save() {
+    if (writer.joinable()) writer.join();
     auto& p = profile;
     if (p.core < miss_counters.size()) {
         const auto& counters = miss_counters[p.core];
@@ -276,36 +324,16 @@ void Owner::Save() {
         return;
     }
     try {
-        Merge(p.loaded, p.observed);
-        Merge(p.loaded, p.gameplay_observed);
         const auto observed = p.observed.size(), gameplay = p.gameplay_observed.size();
+        std::vector<Record> recent = std::move(p.observed);
+        recent.insert(recent.end(), p.gameplay_observed.begin(), p.gameplay_observed.end());
         // Merged: a second Save must not count these samples again.
         p.observed.clear();
         p.gameplay_observed.clear();
-        std::error_code ec;
-        std::filesystem::create_directories(p.path.parent_path(), ec);
-        if (ec) {
-            LOG_WARNING(Core, "JIT profile {} core {}: directory unavailable: {}", p.layout->name, p.core,
-                        ec.message());
-            return;
-        }
-        auto temp = p.path;
-        temp += ".tmp";
-        std::ofstream file{temp, std::ios::binary | std::ios::trunc};
-        const bool written = Write(file, *p.layout, p.title, p.build, p.core, p.loaded);
-        file.flush();
-        const bool flushed = bool(file);
-        file.close();
-        if (!written || !flushed || file.fail()) {
-            LOG_WARNING(Core, "JIT profile {} core {}: write failed, previous profile retained", p.layout->name,
-                        p.core);
-            return;
-        }
-        // Replace only after a complete close. No delete-before-rename gap.
-        std::filesystem::rename(temp, p.path, ec);
-        if (ec) {
-            LOG_WARNING(Core, "JIT profile {} core {}: replacement failed: {}", p.layout->name, p.core,
-                        ec.message());
+        p.taken = 0;
+        const auto error = MergeIntoFile(p.path, *p.layout, p.title, p.build, p.core, p.loaded, recent);
+        if (!error.empty()) {
+            LOG_WARNING(Core, "JIT profile {} core {}: {}", p.layout->name, p.core, error);
             return;
         }
         LOG_INFO(Core, "JIT profile {} core {}: saved {} descriptors, {} observed, {} during T, {} dropped at limit",

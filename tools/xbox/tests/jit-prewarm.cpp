@@ -268,6 +268,41 @@ int main() {
     { std::ifstream file{target, std::ios::binary};
       assert(Read(file, std::filesystem::file_size(target), A64Layout, 123, build, 2, loaded)); }
     std::filesystem::remove(target, ec);
+    // Saved while playing: only what is new, less and less often, and merged with the file.
+    {
+        using namespace std::chrono_literals;
+        const auto start = std::chrono::steady_clock::time_point{1h};
+        Profile playing{A64Layout};
+        const Record first{0x100, 11, 4}, second{0x200, 12, 4}, third{0x300, 13, 4};
+        playing.observed = {first};
+        assert(playing.TakeUnsaved(start).empty() && playing.TakeUnsaved(start + 59s).empty());
+        auto tail = playing.TakeUnsaved(start + 60s);
+        assert(tail.size() == 1 && tail[0].descriptor == first.descriptor);
+        std::vector<Record> none;
+        assert(MergeIntoFile(target, A64Layout, 123, build, 2, none, tail).empty());
+        assert(playing.TakeUnsaved(start + 1000s).empty()); // Nothing new.
+        playing.observed.push_back(second);
+        assert(playing.TakeUnsaved(start + 179s).empty()); // Now every two minutes.
+        tail = playing.TakeUnsaved(start + 180s);
+        assert(tail.size() == 1 && tail[0].descriptor == second.descriptor);
+        std::vector<Record> merged;
+        assert(MergeIntoFile(target, A64Layout, 123, build, 2, merged, tail).empty() && merged.size() == 2);
+        // The final save merges all of it again: the same file and nothing counted twice.
+        playing.observed.push_back(third);
+        const Record sampled{0x100, 11, 4, 1};
+        auto all = playing.observed;
+        all.push_back(sampled);
+        playing.loaded = merged;
+        playing.Settle();
+        assert(playing.loaded.empty() && playing.loaded.capacity() == 0 && playing.Classify(first) == Miss::Unlearned);
+        assert(MergeIntoFile(target, A64Layout, 123, build, 2, playing.loaded, all).empty());
+        std::vector<Record> saved;
+        { std::ifstream file{target, std::ios::binary};
+          assert(Read(file, std::filesystem::file_size(target), A64Layout, 123, build, 2, saved)); }
+        assert(saved.size() == 3 && saved[0].gameplay_samples == 1 && saved[1].gameplay_samples == 0);
+        assert(!std::filesystem::exists(temp));
+        std::filesystem::remove(target, ec);
+    }
     // Owners on one shared cache share one budget: per core times the owners warming on it.
     static_assert(SharedCodeBudget(128, 0) == 128 && SharedCodeBudget(128, 1) == 128);
     static_assert(SharedCodeBudget(128, 3) == 384 && SharedCodeBudget(SIZE_MAX / 2, 3) == SIZE_MAX);
