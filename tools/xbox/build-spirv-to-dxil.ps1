@@ -13,6 +13,8 @@
 param(
     [string] $WorkDir = (Join-Path $PSScriptRoot "..\..\..\mesa-build"),
     [string] $MesaVersion = "26.2.3",
+    # From the version's release notes (docs.mesa3d.org/relnotes); pass "" with another version.
+    [string] $MesaSha256 = "1628058a8d2c0615975de5a15ab7bbb9638c50000b5bed9456ff423ea034a81f",
     # Wipe and reconfigure the build tree (after changing options or the Mesa version).
     [switch] $Reconfigure
 )
@@ -28,8 +30,23 @@ $venv = Join-Path $WorkDir "venv"
 if (-not (Test-Path (Join-Path $src "meson.build"))) {
     $tarball = Join-Path $WorkDir "mesa-$MesaVersion.tar.xz"
     if (-not (Test-Path $tarball)) {
-        Write-Host "downloading Mesa $MesaVersion ..."
-        Invoke-WebRequest "https://archive.mesa3d.org/mesa-$MesaVersion.tar.xz" -OutFile $tarball
+        # Mesa's server is out of reach for a minute now and then: try again before giving up. Without
+        # the progress bar, which slows Windows PowerShell's downloads many times over.
+        $ProgressPreference = "SilentlyContinue"
+        $partial = "$tarball.part"
+        foreach ($wait in 15, 30, 60, 120, 0) {
+            try {
+                Write-Host "downloading Mesa $MesaVersion ..."
+                Invoke-WebRequest "https://archive.mesa3d.org/mesa-$MesaVersion.tar.xz" -OutFile $partial -UseBasicParsing
+                if ($MesaSha256 -and (Get-FileHash $partial -Algorithm SHA256).Hash -ne $MesaSha256) { throw "Mesa checksum mismatch" }
+                Move-Item $partial $tarball -Force
+                break
+            } catch {
+                if ($wait -eq 0) { throw }
+                Write-Warning "$_ Trying again in $wait s."
+                Start-Sleep -Seconds $wait
+            }
+        }
     }
     Write-Host "extracting $tarball ..."
     # Python, not tar: Windows 10's tar hangs on .xz, and a GNU tar earlier on PATH (devkitPro's
