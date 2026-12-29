@@ -140,7 +140,7 @@ struct NspUpload::Impl {
     std::stop_source cancellation;
     bool system_files{}, consume{}, developer{};
 
-    // Blocks received or on their way, by offset. All under `mutex`, but `file` is only touched by
+    // Blocks received or on their way, by offset. All under `mutex`, but `output` is only touched by
     // the thread that set `writing`, or while no block is being received.
     struct Block {
         std::unique_ptr<char[]> bytes; ///< Null while it is being received.
@@ -154,7 +154,7 @@ struct NspUpload::Impl {
     unsigned receiving{};
     bool writing{};
     std::condition_variable written;
-    std::unique_ptr<File> file;
+    std::unique_ptr<File> output;
 
     /// Writes the blocks that are next in the file. With `mutex` held; released around the disk.
     void Write(std::unique_lock<std::mutex>& lock, UploadPerformance& performance) {
@@ -171,11 +171,11 @@ struct NspUpload::Impl {
                 lock.unlock();
                 auto at = Clock::now();
                 try {
-                    if (!file) { file = std::make_unique<File>(Payload(), GENERIC_WRITE, OPEN_EXISTING); file->Truncate(offset); }
-                    file->Write(block.bytes.get(), block.length);
+                    if (!output) { output = std::make_unique<File>(Payload(), GENERIC_WRITE, OPEN_EXISTING); output->Truncate(offset); }
+                    output->Write(block.bytes.get(), block.length);
                     performance.write_us += Elapsed(at);
                     at = Clock::now();
-                    if (save) file->Flush(); // The checkpoint never leads the data.
+                    if (save) output->Flush(); // The checkpoint never leads the data.
                     performance.flush_us += Elapsed(at);
                 } catch (...) { lock.lock(); backlog -= block.length; throw; }
                 lock.lock();
@@ -189,7 +189,7 @@ struct NspUpload::Impl {
                 }
             }
         } catch (...) { // Where the file stands is unknown: opened again, it is cut at `offset`.
-            file.reset();
+            output.reset();
             writing = false;
             written.notify_all();
             throw;
@@ -213,13 +213,13 @@ struct NspUpload::Impl {
             length = plan->size;
             if (Free(Games()) < length + StorageReserveFor(Games())) return "space";
             { std::lock_guard lock{mutex}; info.unpacked = 0; info.unpack_total = length; }
-            File output{target, GENERIC_WRITE, CREATE_ALWAYS};
+            File made{target, GENERIC_WRITE, CREATE_ALWAYS};
             result = SolidNsz::Convert(read, *plan,
                 [&](const void* bytes, std::size_t count) {
-                    try { output.Write(static_cast<const char*>(bytes), count); return true; } catch (...) { return false; }
+                    try { made.Write(static_cast<const char*>(bytes), count); return true; } catch (...) { return false; }
                 },
                 [&](std::uint64_t done) { std::lock_guard lock{mutex}; info.unpacked = done; }, cancellation.get_token());
-            if (result == SolidNsz::Result::Done) { output.Flush(); identity = output.Identity(); }
+            if (result == SolidNsz::Result::Done) { made.Flush(); identity = made.Identity(); }
         }
         { std::lock_guard lock{mutex}; info.unpacked = info.unpack_total = 0; }
         if (result != SolidNsz::Result::Done) {
@@ -242,7 +242,7 @@ struct NspUpload::Impl {
         std::erase_if(blocks, [](const auto& item) { return item.second.bytes != nullptr; });
         backlog = 0;
         info.received = info.offset;
-        const auto open = std::move(file);
+        const auto open = std::move(output);
         if (!open || info.offset == durable) return;
         open->Flush();
         Checkpoint();
@@ -426,7 +426,7 @@ UploadResult NspUpload::Create(std::string name, std::string fingerprint, std::u
         for (const auto* checkpoint : {"checkpoint0.json", "checkpoint1.json", "checkpoint.tmp"})
             fs::remove(impl->folder / checkpoint);
         impl->generation = 0;
-        impl->file.reset(); impl->blocks.clear(); impl->backlog = 0;
+        impl->output.reset(); impl->blocks.clear(); impl->backlog = 0;
         File file{payload, GENERIC_WRITE, CREATE_ALWAYS};
         const auto identity = file.Identity();
         impl->file_id = FileId(identity); impl->volume = identity.dwVolumeSerialNumber;
@@ -511,7 +511,7 @@ UploadResult NspUpload::Append(const std::string& id, std::uint64_t offset, std:
         try {
             impl->Rest();
             File{impl->Payload(), GENERIC_WRITE, OPEN_EXISTING}.Truncate(info.offset);
-        } catch (...) { error = "disk"; impl->file.reset(); }
+        } catch (...) { error = "disk"; impl->output.reset(); }
         info.busy=false; info.phase="paused"; info.error=error;
     }
     if (!impl->receiving) impl->written.notify_all();
@@ -525,7 +525,7 @@ UploadResult NspUpload::Discard(const std::string& id) {
     if (impl->receiving) return {409, "busy"};
     if (id != impl->info.id) return {404, "upload"};
     try {
-        impl->file.reset(); impl->blocks.clear(); impl->backlog = 0; impl->durable = 0;
+        impl->output.reset(); impl->blocks.clear(); impl->backlog = 0; impl->durable = 0;
         fs::remove(impl->Payload());
         for (const auto* file : {"checkpoint0.json", "checkpoint1.json", "checkpoint.tmp"}) fs::remove(impl->folder / file);
         const bool available=impl->info.available;
